@@ -1,14 +1,20 @@
-# host-windows — ud-host
+# host-windows — cabledeck-host
 
-Windows tarafı: Samsung tableti USB'den algılar, `adb forward` kurar, Android uygulamasını başlatır.
-Her bağlantıda Intel UHD üzerinde 120 Hz bir sanal ekran açar ve HEVC görüntüyle Opus sesi
-`docs/PROTOCOL.md`'ye göre gönderir.
+CableDeck'in Windows motoru. Takılan Android cihazı Android Open Accessory v2 (AOA2) moduna
+alır ve doğrudan USB bulk hattı üzerinden konuşur (tethering, adb, cihazda ayar yok; libusb:
+WinUSB + UsbDk arka uçları). Her bağlantıda bir sanal ekran açar, HEVC görüntüyle Opus
+sesi `docs/PROTOCOL.md`'ye göre gönderir. Ses paylaşılırken Windows varsayılan çıkışı sanal hatta
+alınır, oturum bitince (ya da çökme sonrası ilk açılışta) eski cihaza geri verilir.
 
 ```
-crates/ud-protocol   Kablo protokolü (başlık, CONTROL JSON, Annex-B yardımcıları) + testler
-crates/ud-host       Uygulama
-  src/usb_watch.rs   VID_04E8 takılma/çıkarılma (CM_Register_Notification)
-  src/adb.rs         adb forward tcp:27183 + am start com.halil.usbdisplay/.MainActivity
+crates/cabledeck-protocol   Kablo protokolü (başlık, CONTROL JSON, Annex-B yardımcıları) + testler
+crates/cabledeck-host       Uygulama
+  src/aoa.rs         AOA2: cihazı bul, 0xC0/51 + 0x40/52 ×6 + 0x40/53 ile aksesuar moduna al,
+                     18D1:2D00/2D01 bulk IN/OUT hattı (UsbLink)
+  src/transport.rs   Link: oturumun bayt hattı (USB bulk; geliştirme için --connect TCP)
+  src/audio_route.rs IPolicyConfig: varsayılan çıkışı sanal hatta al / geri ver (restore dosyası)
+  src/status.rs      --gui: stdout'a `@cd {json}` durum satırları
+  src/gpu_select.rs  Kodlayıcı GPU'su (ad, iGPU/dGPU, üretici) → kontrol paneli
   src/driver_ctl.rs  Legacy UD IddCx sürücüsüne IOCTL; VirtualMonitor (RAII): drop = ekran kaldırılır
   src/vdd.rs         İmzalı VirtualDrivers VDD: vdd_settings.xml mod ekleme + RELOAD_DRIVER (pipe)
   src/display.rs     Ekranı topolojide bulma (VDD, "UD Virtual", ikincil, birincil), mod ayarı
@@ -29,7 +35,7 @@ crates/ud-host       Uygulama
 | RTX D0, 3D yükü ≥ %20 (oyun vb.) | `hevc_nvenc` | Yük %5'in altına inince QSV'ye döner (3 sn'de bir kontrol, yeni IDR ile) |
 
 - Yakalama cihazı **her zaman** sanal ekranın bağlı olduğu adaptörde oluşturulur. Sürücü bunu
-  Intel'e sabitler. Ekran yine de NVIDIA'ya düşerse `ud-host` yakalamayı reddeder, D3D11 device
+  Intel'e sabitler. Ekran yine de NVIDIA'ya düşerse `cabledeck-host` yakalamayı reddeder, D3D11 device
   açmaz.
 - QSV yolu zero-copy çalışır: NV12 doku, aynı Intel D3D11 cihazındaki QSV havuzuna GPU'da
   kopyalanır.
@@ -48,35 +54,38 @@ cargo test
 
 `.cargo/config.toml`, `FFMPEG_DIR` değişkenini `third_party/ffmpeg`'e yönlendirir. Ortamda
 `FFMPEG_DIR` zaten tanımlıysa o kullanılır. Build betiği FFmpeg DLL'lerini `target\<profil>\`
-altına kopyalar. Dağıtırken `ud-host.exe` ile `third_party\ffmpeg\bin\*.dll` dosyalarını aynı
+altına kopyalar. Dağıtırken `cabledeck-host.exe` ile `third_party\ffmpeg\bin\*.dll` dosyalarını aynı
 klasöre koyun.
 
 ## Çalıştırma
 
 ```powershell
-.\target\release\ud-host.exe              # sürücü kurulu olmalı (driver-idd/README.md)
-.\target\release\ud-host.exe --self-test  # sürücü/tablet olmadan: politika + yakalama + QSV + Opus testi
-.\target\release\ud-host.exe --help
+.\target\release\cabledeck-host.exe              # sürücü kurulu olmalı (driver-idd/README.md)
+.\target\release\cabledeck-host.exe --self-test  # sürücü/tablet olmadan: politika + yakalama + QSV + Opus testi
+.\target\release\cabledeck-host.exe --help
 ```
 
 | Seçenek | Açıklama |
 |---|---|
-| `--encoder auto\|qsv\|nvenc\|amf\|x264` | Varsayılan `auto` (ya da `UD_ENCODER`): `hevc_qsv → hevc_nvenc → hevc_amf → libx264` donanım testi, çalışan ilki. libx264 (H.264) yalnızca istemci `h264` bildirirse |
+| `--encoder auto\|qsv\|nvenc\|amf\|x264` | Varsayılan `auto` (ya da `CABLEDECK_ENCODER`): `hevc_qsv → hevc_nvenc → hevc_amf → libx264` donanım testi, çalışan ilki. libx264 (H.264) yalnızca istemci `h264` bildirirse |
 | `--display auto\|vdd\|idd\|secondary\|mirror` | Yakalanan ekran. `auto`: VDD → legacy UD IDD → ikincil ekran → birincil ekran aynası |
 | `--mirror` / `--no-mirror-fallback` | Doğrudan ayna / sanal-ikincil ekran yoksa hata ver |
 | `--max-bitrate <kbps>` | Üst sınır, varsayılan 80000. Otomatik değer ≈ 0,08 bit/piksel (2560x1600@120 ≈ 39 Mbps) |
-| `--no-audio` | Ses gönderme |
-| `--adb <yol>` | adb.exe. Verilmezse sırayla `%ADB%`, PATH, `ANDROID_HOME`, `%LOCALAPPDATA%\Android\Sdk`, exe klasörü denenir |
-| `--no-launch` | Android uygulamasını otomatik başlatma |
+| `--fps <n>` / `--resolution <GxY>` | Kare hızı üst sınırı / sanal ekran çözünürlüğü |
+| `--no-audio` | Ses gönderme; varsayılan çıkış değiştirilmez |
+| `--no-pen` / `--no-touch` | S-Pen / dokunmatik girdisini Windows'a iletme |
+| `--connect <ip[:port]>` | USB (AOA2) yerine TCP ile sabit adrese bağlan (geliştirme / test) |
+| `--gui` | CableDeck.exe altında: `@cd {json}` durum satırları, stdin kapanınca çık |
+| `--restore-audio` | Yarım kalan ses yönlendirmesini geri al ve çık |
 | `-v` | Ayrıntılı log (`RUST_LOG` de geçerli) |
 
 Otomasyon:
-- Uygulama açılınca ya da USB'ye bir Samsung cihaz (`VID_04E8`) takılınca: `adb forward` ve
-  `am start` çalışır.
-- Bağlantı yokken `adb forward` 5 sn'de bir yenilenir. Uygulama ise yalnızca açılışta ve USB
-  takılınca başlatılır; tablette kullanıcının kapattığı uygulama tekrar tekrar açılmaz.
-- Bağlantı koparsa (EOF, 5 sn ping yok, USB çıkarıldı) sanal ekran hemen kaldırılır. Host
-  çökerse sürücü watchdog'u ekranı 5 sn içinde kaldırır.
+- Yarım saniyede bir USB aygıt listesi okunur; Android cihaz takılınca aksesuar moduna alınır.
+  Açılışta zaten aksesuar modunda olan cihaz bir kez yeniden başlatılır (uygulama HELLO'dan başlar).
+- Genişlet / Çoğalt Windows'a aittir (Win+P); host ekran düzenini değiştirmez. Çoğalt'ta sanal
+  ekranın modu da değiştirilmez (laptop ekranını etkilerdi).
+- Bağlantı koparsa (EOF, 5 sn ping yok, USB çıkarıldı) sanal monitör 15 sn bekletilir; cihaz bu
+  sürede dönerse aynı monitör kullanılır, dönmezse kaldırılır.
 
 Oturum açılışında arka planda başlatmak için: Görev Zamanlayıcı → "Oturum açıldığında" →
-`ud-host.exe`.
+`cabledeck-host.exe`.

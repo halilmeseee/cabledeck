@@ -1,12 +1,12 @@
 // ProcessRunner: runs a console tool hidden, collects stdout + stderr, enforces a timeout.
-// Shared source: compiled into UsbDisplay.exe and UsbDisplay-Setup.exe (C# 5, .NET Framework 4).
+// Shared source: compiled into CableDeck.exe and CableDeck-Setup.exe (C# 5, .NET Framework 4).
 
 using System;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
 
-namespace UsbDisplay.Common
+namespace CableDeck.Common
 {
     public static class ProcessRunner
     {

@@ -1,0 +1,31 @@
+// Windows resources of cabledeck-host.exe: application icon (assets/icon, tools/icon/IconGen.cs) and
+// version info. build.rs passes UD_VER (a,b,c,0) and UD_VER_STR ("a.b.c").
+#include <winver.h>
+
+1 ICON "../../../assets/icon/cabledeck.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION UD_VER
+PRODUCTVERSION UD_VER
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "CableDeck"
+            VALUE "FileDescription", "CableDeck host"
+            VALUE "FileVersion", UD_VER_STR
+            VALUE "InternalName", "cabledeck-host"
+            VALUE "LegalCopyright", "MIT License"
+            VALUE "OriginalFilename", "cabledeck-host.exe"
+            VALUE "ProductName", "CableDeck"
+            VALUE "ProductVersion", UD_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

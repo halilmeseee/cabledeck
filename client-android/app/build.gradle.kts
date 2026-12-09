@@ -1,35 +1,36 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
-    namespace = "com.halil.usbdisplay"
-    compileSdk = 34
+    namespace = "com.halil.cabledeck"
+    compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.halil.usbdisplay"
+        applicationId = "com.halil.cabledeck"
         minSdk = 30
-        targetSdk = 34
-        versionCode = 2
-        versionName = "1.0.1"
+        targetSdk = 35
+        versionCode = 3
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        vectorDrawables {
+            useSupportLibrary = true
+        }
     }
 
-    // Optional release signing. The keystore never lives in the repo: point UD_KEYSTORE (env var or
-    // Gradle property) at it and pass the passwords the same way. Without it the release APK stays
-    // unsigned and scripts/package-release.ps1 ships the (debug-key signed) Debug build instead.
     fun signingValue(name: String): String? =
         (project.findProperty(name) as String?) ?: System.getenv(name)
-    val releaseKeystore = signingValue("UD_KEYSTORE")?.let { file(it) }?.takeIf { it.isFile }
+    val releaseKeystore = signingValue("CD_KEYSTORE")?.let { file(it) }?.takeIf { it.isFile }
     if (releaseKeystore != null) {
         signingConfigs {
             create("release") {
                 storeFile = releaseKeystore
-                storePassword = signingValue("UD_KEYSTORE_PASSWORD")
-                keyAlias = signingValue("UD_KEY_ALIAS")
-                keyPassword = signingValue("UD_KEY_PASSWORD") ?: signingValue("UD_KEYSTORE_PASSWORD")
+                storePassword = signingValue("CD_KEYSTORE_PASSWORD")
+                keyAlias = signingValue("CD_KEY_ALIAS")
+                keyPassword = signingValue("CD_KEY_PASSWORD") ?: signingValue("CD_KEYSTORE_PASSWORD")
             }
         }
     }
@@ -43,6 +44,11 @@ android {
                 "proguard-rules.pro"
             )
         }
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
     }
 
     compileOptions {
@@ -60,8 +66,16 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.12.0")
-    implementation("androidx.appcompat:appcompat:1.6.1")
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20231013")

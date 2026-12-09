@@ -1,12 +1,12 @@
-// VddController: everything USB Display does with the Virtual Display Driver device
+// VddController: everything CableDeck does with the Virtual Display Driver device
 // (Root\MttVDD) through SetupAPI: find, create + install (what devcon does), enable / disable
 // (Device Manager's "Disable device"), remove.
 //
 // A disabled VDD adapter has no monitor, so Windows is back to its own screens and no window
-// can end up on an invisible "ghost" display. UsbDisplay.exe enables it only while sharing; the
+// can end up on an invisible "ghost" display. CableDeck.exe enables it only while sharing; the
 // installer leaves it disabled. All of this needs administrator rights.
 //
-// Shared source: compiled into UsbDisplay.exe and UsbDisplay-Setup.exe (C# 5, .NET Framework 4).
+// Shared source: compiled into CableDeck.exe and CableDeck-Setup.exe (C# 5, .NET Framework 4).
 
 using System;
 using System.ComponentModel;
@@ -14,7 +14,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace UsbDisplay.Common
+namespace CableDeck.Common
 {
     public enum VddState { Missing, Enabled, Disabled }
 

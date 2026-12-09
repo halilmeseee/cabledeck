@@ -62,3 +62,12 @@ captures/
 
 # ---- Release output (scripts/package-release.ps1) ----
 /dist/
+
+# ---- Build output / temporary files ----
+/build/
+**/build/
+!driver-idd/build/
+*.log
+*.txt
+!**/CMakeLists.txt
+

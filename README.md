@@ -1,14 +1,16 @@
-# USB Display Suite
+# CableDeck
 
-Android tableti USB kablosuyla Windows PC'ye **ikinci ekran + hoparlör** olarak bağlar.
-Windows tarafı (`ud-host`) imzalı bir sanal ekranı yakalar, GPU'da HEVC/H.264 olarak kodlar,
-sesi Opus ile sıkıştırır ve `adb forward` üzerinden tablete gönderir. Tablet uygulaması
-donanım kod çözücüyle düşük gecikmeli oynatır. S-Pen (basınç, eğim, havada imleç, silgi, yan tuş)
-ve 10 parmak çoklu dokunma Windows'a yerel kalem / dokunmatik girdisi olarak iletilir. Tabletin
-ses seviyesi Windows ana ses seviyesini ve sessiz durumunu izler.
+Android telefon ve tabletleri USB kablosuyla Windows PC'ye **ikinci ekran + hoparlör** olarak
+bağlar: **tak-çalıştır**, cihazda hiçbir ayar gerekmez. Windows motoru (`cabledeck-host`) cihazı
+**Android Open Accessory v2 (AOA2)** moduna alır ve doğrudan USB bulk hattı üzerinden konuşur
+(tethering, adb veya USB hata ayıklama yok). İmzalı bir sanal ekranı yakalar, GPU'da HEVC/H.264
+olarak kodlar, sesi Opus ile sıkıştırır; cihazdaki uygulama donanım kod çözücüyle düşük
+gecikmeli oynatır. S-Pen (basınç, eğim, havada imleç, silgi, yan tuş) ve çoklu dokunma Windows'a yerel kalem / dokunmatik girdisi
+olarak iletilir.
 
-**Secure Boot uyumludur:** test imzası (`bcdedit /set testsigning on`) veya kendinden imzalı
-sertifika gerekmez. Kurulan her sürücü üreticisi tarafından imzalıdır.
+**Secure Boot uyumludur:** test imzası (`bcdedit /set testsigning on`) gerekmez. Çekirdek
+sürücüleri (VDD, VB-Cable, UsbDk) üreticileri tarafından imzalıdır; AOA2 için yalnızca Windows'un
+kendi `winusb.sys`'i kullanılır (bkz. [USB bağlantısı](#usb-bağlantısı-aoa2)).
 
 ## Sistem gereksinimleri
 
@@ -16,23 +18,40 @@ sertifika gerekmez. Kurulan her sürücü üreticisi tarafından imzalıdır.
 |---|---|
 | İşletim sistemi | Windows 10 21H2+ / Windows 11, x64. Secure Boot açık olabilir |
 | Sanal ekran | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (imzalı, MIT). Kurucuya gömülü |
-| Ses (isteğe bağlı) | [VB-Audio Virtual Cable](https://vb-audio.com/Cable/): Windows ses menüsünde ayrı bir "tablet hoparlörü". Kurucu indirir. Yoksa tüm sistem sesi gönderilir |
-| adb | Android platform-tools. Yoksa kurucu indirir |
+| Ses (isteğe bağlı) | [VB-Audio Virtual Cable](https://vb-audio.com/Cable/). Kurucu indirir |
+| Bağlantı | USB kablosu (AOA2). [UsbDk](https://github.com/daynix/UsbDk) (Red Hat imzalı, Apache-2.0) ve WinUSB paketi kurucuya gömülü |
 | GPU | Intel Quick Sync, NVIDIA NVENC veya AMD AMF'li herhangi bir GPU. Yoksa CPU (x264) |
-| Tablet | Android 11+ (API 30), HEVC veya H.264 donanım kod çözücü, USB hata ayıklama açık |
+| Cihaz | Android 11+ (API 30) telefon / tablet, HEVC veya H.264 donanım kod çözücü |
 
-## Desteklenen kodlayıcılar
+## USB bağlantısı (AOA2)
 
-`ud-host` önce sanal ekranın çizileceği GPU'yu seçer (DXGI: etkin monitör çıkışları, ayrılmış VRAM):
+1. Kablo takılınca `cabledeck-host` cihazı bulur (MTP / PTP / ADB arayüzü ya da bir Android
+   üreticisinin USB VID'i) ve üç kontrol isteği gönderir: `0xC0/51` (AOA sürümü, ≥ 1), `0x40/52`
+   × 6 ("CableDeck", "CableDeck", "CableDeck USB Display & Input", "1.1.0",
+   `https://github.com/halilmeseee/cabledeck`, "0000000012345678") ve `0x40/53` (aksesuar modunu
+   başlat). Telefonun MTP sürücüsü Windows'a aittir; isteği gönderebilmek için libusb'nin
+   **UsbDk** arka ucu cihazı bir an devralır.
+2. Cihaz `18D1:2D00` / `18D1:2D01` olarak yeniden bağlanır. `cabledeck-aoa.inf` buna Windows'un
+   kendi WinUSB sürücüsünü bağlar (sürücü uyarısı çıkmaz); host aksesuar arayüzünün Bulk IN / Bulk
+   OUT uç noktalarını açar.
+3. Android'de CableDeck uygulaması `USB_ACCESSORY_ATTACHED` ile açılır ve HELLO gönderir; aynı
+   ikili paket protokolü (HELLO, video, ses, `0x04` S-Pen / dokunmatik) bu bulk hattında çalışır.
 
-- **Dizüstü** (pil var): birden çok GPU ekran sürüyorsa VRAM'i 2 GB altındaki entegre GPU seçilir,
-  harici GPU uykuda kalır. Hibrit Intel + NVIDIA'da RTX zaten uyanık ve yükteyse NVENC'e geçilir.
-- **Masaüstü** (pil yok): ana monitörü süren kart. Masaüstü Intel Arc (A380, A750, B580) iGPU ile
-  karıştırılmaz.
+`cabledeck-aoa.inf` Microsoft imzalı değildir: kurucu (Zadig / libwdi yöntemi) bu bilgisayarda bir
+sertifika üretir, kataloğu bir kez imzalar, sertifikanın açık anahtarını `LocalMachineRoot` ve
+`TrustedPublisher`'a ekler; özel anahtar yalnızca bellekte bulunur ve hemen atılır, başka hiçbir
+şey imzalanamaz. Kaldırıcı paketi ve sertifikayı siler. Cihaz adı HELLO mesajındaki üretici + modelden gelir (ör. "Samsung
+SM-X820"); boşsa "Android Cihaz" gösterilir.
 
-Seçilen GPU'nun üreticisi `--encoder auto` önceliğini belirler: Intel `hevc_qsv`, NVIDIA `hevc_nvenc`,
-AMD `hevc_amf`. GPU adı `vdd_settings.xml` içindeki `<friendlyname>`e yazılır. Sonra her aday gerçek bir
-`avcodec_open2` denemesiyle test edilir ve çalışan ilki kullanılır (öncelikli olan başta, ardından):
+Bağlantı koparsa sanal monitör 15 sn bekletilir: cihaz bu sürede dönerse aynı monitör kullanılır
+ve Windows pencere düzeni bozulmaz. Monitörün EDID seri numarası sabittir; Windows ölçek ve
+konum ayarını her bağlantıda hatırlar.
+
+## Kodlayıcılar
+
+`cabledeck-host` önce sanal ekranın çizileceği GPU'yu seçer (DXGI: etkin monitör çıkışları,
+ayrılmış VRAM). Dizüstünde entegre GPU tercih edilir, harici GPU uykuda kalır; RTX zaten uyanık ve
+yükteyse NVENC'e geçilir. Her aday gerçek bir `avcodec_open2` denemesiyle test edilir:
 
 | Sıra | Kodlayıcı | Donanım |
 |---|---|---|
@@ -41,119 +60,107 @@ AMD `hevc_amf`. GPU adı `vdd_settings.xml` içindeki `<friendlyname>`e yazılı
 | 3 | `hevc_amf` | AMD AMF |
 | 4 | `libx264` | CPU, H.264. Yalnızca tablet `h264` bildirirse |
 
-Elle seçim: `--encoder auto|qsv|nvenc|amf|x264` veya `UD_ENCODER` ortam değişkeni.
+Kareler 120 Hz'lik bir zamanlayıcıyla (frame pacer) gönderilir. Elle seçim:
+`--encoder auto|qsv|nvenc|amf|x264` veya `CABLEDECK_ENCODER` ortam değişkeni.
+
+## Ses aktarımı
+
+"Ses Aktarımı" açıkken host, paylaşım başlamadan önce Windows'un varsayılan çıkışını (ör. Realtek
+hoparlör) `%LOCALAPPDATA%\CableDeck\audio-restore.txt` dosyasına kaydeder ve varsayılanı sanal
+hatta (VB-Cable "CABLE Input") alır. Paylaşım durunca, bağlantı kopunca veya uygulama kapanınca
+eski cihaz `IPolicyConfig` ile hemen geri verilir. Host çökerse bir sonraki açılışta ya da
+`cabledeck-host --restore-audio` ile geri alınır.
 
 ## Kurulum (hazır paket)
 
-1. Tablette **Geliştirici seçenekleri > USB hata ayıklama**'yı açın, tableti USB ile bağlayın.
-2. `UsbDisplay-Setup.exe`'ye çift tıklayın. Yönetici izni ister (UAC). Kurulum klasörünü seçin
-   (varsayılan `C:\Program Files\UsbDisplay`), kutucukları işaretleyip **Install**'a basın.
-   Kurucu arka planda, sürücü arayüzü veya konsol penceresi açmadan şunları yapar:
-   - `UsbDisplay.exe` kontrol panelini, `ud-host`'u, FFmpeg DLL'lerini ve APK'yı kopyalar.
-     Başlat menüsüne ve isterseniz masaüstüne `UsbDisplay.exe` kısayolu ekler. "Uygulamalar ve
-     özellikler"e kaldırma kaydı yazar.
-   - Pakete gömülü, imzalı Virtual Display Driver'ı `pnputil` ile kurar ve `Root\MttVDD`
-     aygıtını oluşturur. Aygıt **devre dışı** bırakılır: masaüstü düzeni paylaşım başlayana
-     kadar değişmez.
-   - `C:\VirtualDisplayDriver` klasörüne `BUILTIN\Users` için değiştirme izni verir.
-     `vdd_settings.xml` dosyasına `1920x1080@60`, `1920x1080@120`, `2560x1600@120` ve `2800x1752@120` modlarını
-     yazar. Böylece `ud-host` yönetici olmadan tabletin modunu ekleyebilir.
-   - VB-Cable yoksa resmi siteden indirir, Authenticode imzasını doğrular ve sessizce kurur.
-   - adb yoksa Google'ın resmi platform-tools paketini indirir, imzasını doğrular.
-   - İşaretliyse APK'yı bağlı ve yetkili tablete `adb install -r` ile yükler.
-3. **USB Display** kısayolunu açın (yönetici izni ister: sanal ekranı açıp kapatır) ve
-   **Paylaşımı Başlat**'a basın. Tablet takılınca bağlantı kendiliğinden kurulur.
+1. `CableDeck-Setup.exe`'ye çift tıklayın. Yönetici izni ister (UAC). **Kurulum Konumu**'nu
+   seçin (varsayılan `C:\Program Files\CableDeck`, **Gözat...**), **Yüklenecek Bileşenler**
+   kartındaki iki seçeneği açık bırakıp **Kurulumu Başlat**'a basın. Kurucu şunları yapar:
+   - `CableDeck.exe` kontrol panelini, `cabledeck-host`'u, FFmpeg DLL'lerini ve APK'yı kopyalar;
+     Başlat menüsü ve masaüstü kısayolu, "Uygulamalar ve özellikler" kaydı ekler.
+   - *Sanal Ekran Sürücüsü (MttVDD):* gömülü, imzalı Virtual Display Driver'ı `pnputil` ile kurar, `Root\MttVDD` aygıtını
+     **devre dışı** oluşturur: masaüstü düzeni paylaşım başlayana kadar değişmez.
+   - `C:\VirtualDisplayDriver` klasörüne `BUILTIN\Users` için değiştirme izni verir ve
+     `vdd_settings.xml`'e `1920x1080@60`, `1920x1200@120`, `2560x1600@120`, `2800x1752@120`
+     modlarını yazar.
+   - *Sanal Ses & Giriş Bileşenleri:* VB-Cable yoksa resmi siteden indirir, Authenticode
+     imzasını doğrular ve sessizce kurur; S-Pen / dokunmatik için sürücü gerekmez (Windows
+     sentetik işaretçi girdisi, 10 1809+, denetlenir).
+   - *USB bağlantı sürücüleri (her zaman):* UsbDk (gömülü MSI; SHA256 sabitli, Red Hat imzası
+     denetlenir) ve WinUSB AOA2 paketi (`pnputil /add-driver`).
+2. Kurulum klasöründeki `CableDeck-Android.apk`'yı cihaza yükleyin.
+3. Cihazı USB kablosuyla takın, **CableDeck**'i açın ve **Paylaşımı Başlat**'a basın. İlk
+   bağlantıda Android "Bu USB aksesuarı için CableDeck açılsın mı?" diye sorar.
 
-Sessiz kurulum: `UsbDisplay-Setup.exe /S [/D=C:\Yol] [/NOVDD] [/NOAUDIO] [/NOADB] [/NOAPK] [/NODESKTOP]`
-(çıkış kodu `3010` = yeniden başlatma gerekli). Kayıt dosyası: `%TEMP%\UsbDisplay-Setup.log`.
-Kaldırma: **Ayarlar > Uygulamalar** veya `UsbDisplay-Uninstall.exe /uninstall [/S] [/REMOVEDRIVER]`.
-Kaldırıcı, VDD sürücüsünü yalnızca onay verilirse kaldırır. VB-Cable kendi kaldırıcısıyla kalır.
+Sessiz kurulum: `CableDeck-Setup.exe /S [/D=C:\Yol] [/NOVDD] [/NOAUDIO] [/NODESKTOP]`
+(çıkış kodu `3010` = yeniden başlatma gerekli). Kayıt dosyası: `%TEMP%\CableDeck-Setup.log`.
+Kaldırma: **Ayarlar > Uygulamalar** veya `CableDeck-Uninstall.exe /uninstall [/S] [/REMOVEDRIVER]`.
 
-## Kaynaktan derleme
+## Kontrol paneli
 
-Gereksinimler: Rust (MSVC araç zinciri), Visual Studio Build Tools (C derleyicisi), JDK 17 ve
-Android SDK (APK için). Kurucu, Windows'la gelen .NET Framework 4 `csc.exe` ile derlenir.
-Inno Setup veya WiX gerekmez.
+`CableDeck.exe`: koyu arayüz (#0F172A), sol üstte CableDeck yazı logosu, sistem tepsisinde
+simge (çift tık: pencereyi göster). Türkçe / İngilizce (varsayılan Türkçe).
 
-```powershell
-powershell -ExecutionPolicy Bypass -File host-windows\scripts\setup-deps.ps1   # FFmpeg shared build
-cd host-windows; cargo build --release; cargo test; cd ..
-powershell -ExecutionPolicy Bypass -File scripts\build-apk.ps1 -Test
-```
-
-Dağıtım paketi:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1
-```
-
-Çıktılar:
-
-- `dist\UsbDisplay-Setup.exe`
-- `dist\UsbDisplay-Android.apk`
-
-APK, `UD_KEYSTORE`, `UD_KEYSTORE_PASSWORD`, `UD_KEY_ALIAS` ve `UD_KEY_PASSWORD` ile verilen
-anahtarla imzalanır. Bunlar verilmezse `%USERPROFILE%\.usb-display-suite\release.jks` yerel
-anahtarı bir kez oluşturulup kullanılır. Bu anahtar depoya girmez; yedekleyin. Sanal ekran
-sürücüsü, sahada test edilmiş `24.12.24` sürümüne sabitlenmiştir ve SHA256 ile doğrulanır.
-
-## Kullanım
-
-**Kontrol paneli (`UsbDisplay.exe`):** tek pencere, %100-%200 DPI'da taşmasız düzen. Üst çubukta tema
-seçici (Sistem, Karanlık, Aydınlık; Sistem modu Windows uygulama temasını canlı izler) ve ⓘ Hakkında.
-
-
-- **Paylaşımı Başlat:** `Root\MttVDD` sanal ekranını etkinleştirir, `ud-host`'u gizli çalıştırır.
-  Pencerede tablet, çözünürlük ve Hz, kodlayıcı, anlık FPS ve ses durumu canlı görünür.
-- **Paylaşımı Durdur**, pencereyi kapatmak, oturum kapatma: önce `ud-host` kapanır, sonra sanal
-  ekran devre dışı kalır. Windows kendi ekranlarına döner; hayalet monitör kalmaz.
-  Uygulama çökerse `ud-host` da kapanır (job object). Açık kalan sanal ekran bir sonraki
-  açılışta kapatılır.
+- **Ana Ekran:** bağlı cihaz (HELLO'daki üretici + model, ör. "Samsung SM-X820"; boşsa "Android
+  Cihaz") ve yeşil "Bağlı" durumu, yenileme hızı ve kodlayıcı GPU'su etiketi (Intel mavi, NVIDIA
+  yeşil, AMD kırmızı; ör. "Intel UHD Graphics • iGPU"), **Paylaşımı Başlat / Durdur** ve tek
+  satır durum bilgisi.
 - **Ayarlar:**
-  - Çözünürlük ve Hz: `2800x1752 @ 120`, `2560x1600 @ 120`, `1920x1080 @ 120`, `1920x1080 @ 60`.
-  - Ekran ölçeği: %100 ile %200 arası.
-  - Kodlayıcı: Otomatik, Intel QSV, NVIDIA NVENC, AMD AMF, CPU.
-  - Ses, dokunmatik ve S-Pen anahtarları.
+  - *Yayın Özellikleri:* Çözünürlük (sanal ekran çözünürlüğü: 2800 × 1752, 2560 × 1600,
+    1920 × 1200), Ses Aktarımı (kapanınca ses laptopa döner), S-Pen (basınç ve eğim), Dokunmatik
+    (çoklu dokunma).
 
-  Ayarlar `%LOCALAPPDATA%\UsbDisplay\config.json` dosyasında saklanır. Paylaşım sırasında
-  değiştirilen ayar `ud-host` yeniden başlatılarak uygulanır. `ud-host` günlüğü aynı klasördeki
-  `ud-host.log` dosyasıdır.
-- **i** (veya F1): sürüm, lisans ve FFmpeg GPL bildirimi.
+  Genişlet / Çoğalt seçimi Windows'a aittir (**Win+P**); CableDeck ekran düzenini değiştirmez.
+  - *Uygulama & Kaynaklar:* Dil, GitHub deposu, Sorun bildir.
+  - *Hakkında.*
+
+Paylaşım sırasında değiştirilen ayar host yeniden başlatılarak uygulanır. Ayarlar
+`%LOCALAPPDATA%\CableDeck\config.json`, host günlüğü aynı klasörde `cabledeck-host.log`.
+Paylaşım durunca önce host kapanır (ses geri verilir), sonra sanal ekran devre dışı kalır.
+Uygulama çökerse host da kapanır (job object); kalan sanal ekran ve ses yönlendirmesi bir sonraki
+açılışta geri alınır.
 
 Komut satırı:
 
 ```powershell
-ud-host.exe              # tablet takılınca bağlanır
-ud-host.exe --self-test  # tablet olmadan: kodlayıcı + yakalama + ses testi
-ud-host.exe --help
+cabledeck-host.exe              # tablet bağlanınca yayın başlar
+cabledeck-host.exe --self-test  # tablet olmadan: kodlayıcı + yakalama + ses testi
+cabledeck-host.exe --help
 ```
 
-Ekran seçimi (`--display auto`): VDD sanal ekranı → legacy `UsbDisplayIdd` → etkin ikincil
-monitör → birincil ekranın aynası. Ayrıntılar: [`host-windows/README.md`](host-windows/README.md).
+## Kaynaktan derleme
+
+Gereksinimler: Rust (MSVC araç zinciri), Visual Studio Build Tools (C derleyicisi), JDK 17 ve
+Android SDK (APK için). Kontrol paneli ve kurucu Windows'la gelen .NET Framework 4 `csc.exe` ile
+derlenir.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File host-windows\scripts\setup-deps.ps1   # FFmpeg shared build
+powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1             # dist\CableDeck\
+powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1           # dist\CableDeck-Setup.exe + APK
+```
+
+APK, `UD_KEYSTORE`, `UD_KEYSTORE_PASSWORD`, `UD_KEY_ALIAS` ve `UD_KEY_PASSWORD` ile verilen
+anahtarla imzalanır; verilmezse `%USERPROFILE%\.usb-display-suite\release.jks` yerel anahtarı bir
+kez oluşturulur. Bu anahtar depoya girmez; yedekleyin. Sanal ekran sürücüsü `24.12.24` sürümüne
+sabitlenmiştir ve SHA256 ile doğrulanır.
 
 ## Depo yapısı
 
 ```
-host-windows/    ud-host (Rust): yakalama, kodlama, ses, oturum, USB algılama
+host-windows/    cabledeck-host (Rust): bağlantı, yakalama, kodlama, ses, oturum
 client-android/  Android istemci (Kotlin): MediaCodec çözme, A/V senkron, girdi
-docs/            Kablo protokolü (PROTOCOL.md)
-driver-idd/      Legacy IddCx sürücüsü (test imzası gerektirir; Secure Boot ile çalışmaz)
-installer/       Tek GUI kurucu (C# WinForms, .NET Framework 4)
-gui/             UsbDisplay.exe kontrol paneli (C# WinForms, .NET Framework 4)
+gui/             CableDeck.exe kontrol paneli (C# WinForms, .NET Framework 4)
+installer/       CableDeck-Setup.exe (C# WinForms, .NET Framework 4)
 common/          Kurucu ve kontrol panelinin ortak kodu (VddController, ProcessRunner)
-scripts/         APK derleme, paketleme
+driver-idd/      Legacy IddCx sürücüsü (sabit EDID; test imzası gerektirir)
+docs/            Kablo protokolü (PROTOCOL.md)
+scripts/         Windows derleme, APK derleme, paketleme
 ```
-
-## Bilinen sınırlamalar
-
-- USB takılma algılaması Samsung (`VID_04E8`) cihazlarına göre ayarlı; diğer cihazlarda
-  `adb devices` yedeği devreye girer.
-- `driver-idd` geliştirme amaçlıdır: Secure Boot açık sistemlerde yüklenmez. Normal kullanım
-  için gerekmez.
 
 ## Lisans
 
-Kaynak kod [MIT](LICENSE) lisanslıdır. `UsbDisplay-Setup.exe` şunları içerir:
+Kaynak kod [MIT](LICENSE) lisanslıdır. `CableDeck-Setup.exe` şunları içerir:
 
 - GPLv3+ lisanslı FFmpeg paylaşımlı kütüphaneleri (`avcodec`, `avutil`, `swresample`; libx264 içerir).
   Sürüm: **FFmpeg n9.1-10-g918444b930-20261205**, derleme:
@@ -165,4 +172,4 @@ Kaynak kod [MIT](LICENSE) lisanslıdır. `UsbDisplay-Setup.exe` şunları içeri
 - MIT lisanslı, imzalı [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
 
 Bunlar kendi lisanslarına tabidir. VB-Audio Virtual Cable (bağış yazılımı) ve Android
-platform-tools pakete gömülmez. Kurucu bunları kurulum sırasında resmi kaynaklarından indirir.
+platform-tools pakete gömülmez; kurucu bunları resmi kaynaklarından indirir.

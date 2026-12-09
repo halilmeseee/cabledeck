@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "USBDisplayClient"
+rootProject.name = "CableDeck"
 include(":app")

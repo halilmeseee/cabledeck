@@ -1,0 +1,403 @@
+//! cabledeck-host: CableDeck's Windows host.
+//!
+//! Finds the Android device on USB and switches it to accessory mode (AOA2, `aoa.rs`: no
+//! setting on the device, no tethering, no adb), and for each connection prepares a monitor in the requested mode (signed
+//! VirtualDrivers VDD, legacy UD IDD, a secondary screen or the mirrored primary) and streams
+//! HEVC/H.264 video + Opus audio (docs/PROTOCOL.md).
+
+mod aoa;
+mod audio;
+mod audio_route;
+mod capture;
+mod clock;
+mod cursor;
+mod display;
+mod driver_ctl;
+mod ffenc;
+mod gpu;
+mod gpu_select;
+mod input;
+mod pacer;
+mod selftest;
+mod session;
+mod status;
+mod transport;
+mod vdd;
+mod video;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+
+use crate::gpu::EncoderChoice;
+use crate::session::{MonitorSlot, SessionEnd};
+
+/// How long the virtual monitor survives without a session (USB hiccup, app restart).
+const MONITOR_GRACE: Duration = Duration::from_secs(15);
+/// Idle loop period while no device is connected: one USB device-list read per tick.
+const IDLE_TICK: Duration = Duration::from_millis(500);
+
+/// Which monitor is streamed (`--display`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayChoice {
+    /// VDD → legacy UD IDD → secondary monitor → mirror (if allowed)
+    Auto,
+    /// VirtualDrivers Virtual Display Driver (signed; works with Secure Boot)
+    Vdd,
+    /// Our own `driver-idd` over IOCTL (legacy, fixed EDID serial, needs test signing)
+    Idd,
+    /// Any active non-primary monitor
+    Secondary,
+    /// The primary screen (mirror)
+    Mirror,
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub encoder: EncoderChoice,
+    pub display: DisplayChoice,
+    /// Mirror the primary screen when no virtual/secondary monitor is found.
+    pub mirror_fallback: bool,
+    pub max_bitrate_kbps: u32,
+    /// `--fps`: upper bound for the refresh rate (virtual monitor mode and frame pacer).
+    pub fps: Option<u32>,
+    pub audio: bool,
+    /// `--connect <ip[:port]>`: TCP to a fixed address instead of USB (AOA2)
+    /// (development, tests).
+    pub connect: Option<SocketAddr>,
+    pub verbose: bool,
+    pub self_test: bool,
+    /// `--restore-audio`: put back the default output a killed run left switched, then exit.
+    pub restore_audio: bool,
+    /// `--vdd-preset`: modes to add to vdd_settings.xml; the host exits afterwards (installer).
+    pub vdd_preset: Vec<(u32, u32, u32)>,
+    /// `--resolution WxH`: virtual monitor size instead of the tablet's native one.
+    pub resolution: Option<(u32, u32)>,
+    /// `--scale <percent>`: Windows display scale (DPI) of the streamed monitor.
+    pub scale: Option<u32>,
+    /// Inject S-Pen / touch input (`--no-pen`, `--no-touch` turn them off).
+    pub pen: bool,
+    pub touch: bool,
+    /// `--gui`: run under CableDeck.exe (status lines on stdout, exit when stdin closes).
+    pub gui: bool,
+}
+
+const USAGE: &str = "\
+cabledeck-host: CableDeck Windows host
+
+KULLANIM: cabledeck-host [seçenekler]
+
+Bağlantı: USB Tethering. Cihazın USB ağ bağdaştırıcısı (RNDIS / NCM) bulunur, ağ geçidinin
+27183 portuna TCP_NODELAY ile doğrudan bağlanılır.
+
+  --encoder auto|qsv|nvenc|amf|x264
+                             Kodlayıcı (varsayılan: auto, ya da CABLEDECK_ENCODER ortam değişkeni)
+                             auto: hevc_qsv → hevc_nvenc → hevc_amf → libx264 sırasıyla
+                             donanım testi; çalışan ilki seçilir
+  --display auto|vdd|idd|secondary|mirror
+                             Yakalanacak ekran (varsayılan: auto = VDD → UD IDD (legacy)
+                             → ikincil ekran → birincil ekran aynası)
+  --mirror                   --display mirror kısaltması
+  --no-mirror-fallback       Sanal/ikincil ekran yoksa birincil ekranı yansıtma, hata ver
+  --max-bitrate <kbps>       Üst bit hızı (varsayılan: 80000)
+  --fps <n>                  Kare hızı üst sınırı (varsayılan: tabletin yenileme hızı, ör. 120)
+  --resolution <GxY>         Sanal ekran çözünürlüğü (varsayılan: tabletin kendi çözünürlüğü)
+  --scale <yüzde>            Sanal ekranın Windows ölçeği: 100|125|150|175|200|...
+  --no-audio                 Ses gönderme (varsayılan çıkış değiştirilmez)
+  --no-pen                   S-Pen girdisini Windows'a iletme
+  --no-touch                 Dokunmatik girdiyi Windows'a iletme
+  --connect <ip[:port]>      USB (AOA2) yerine TCP ile sabit adrese bağlan (geliştirme / test)
+  --gui                      CableDeck.exe altında çalış: stdout'a durum satırları (@cd {json}),
+                             stdin kapanınca çık
+  --restore-audio            Yarım kalan ses yönlendirmesini geri al ve çık
+  -v, --verbose              Ayrıntılı log
+  --self-test                Sürücü/tablet olmadan yakalama, kodlama ve ses hattını dene
+  --vdd-preset <GxY@Hz,...>  Modları vdd_settings.xml'e ekle ve çık (kurucu kullanır)
+";
+
+fn parse_args() -> Result<Options> {
+    let mut o = Options {
+        encoder: EncoderChoice::from_env(),
+        display: DisplayChoice::Auto,
+        mirror_fallback: true,
+        max_bitrate_kbps: 80_000,
+        fps: None,
+        audio: true,
+        connect: None,
+        verbose: false,
+        self_test: false,
+        restore_audio: false,
+        vdd_preset: Vec::new(),
+        resolution: None,
+        scale: None,
+        pen: true,
+        touch: true,
+        gui: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--encoder" => {
+                let v = args.next();
+                o.encoder = match v.as_deref().and_then(EncoderChoice::parse) {
+                    Some(c) => c,
+                    None => bail!("--encoder auto|qsv|nvenc|amf|x264 bekleniyor, verilen: {v:?}"),
+                }
+            }
+            "--display" => {
+                o.display = match args.next().as_deref() {
+                    Some("auto") => DisplayChoice::Auto,
+                    Some("vdd") => DisplayChoice::Vdd,
+                    Some("idd") => DisplayChoice::Idd,
+                    Some("secondary") => DisplayChoice::Secondary,
+                    Some("mirror") => DisplayChoice::Mirror,
+                    other => bail!("--display auto|vdd|idd|secondary|mirror bekleniyor, verilen: {other:?}"),
+                }
+            }
+            "--mirror" => o.display = DisplayChoice::Mirror,
+            "--no-mirror-fallback" => o.mirror_fallback = false,
+            "--max-bitrate" => o.max_bitrate_kbps = args.next().context("--max-bitrate <kbps>")?.parse()?,
+            "--fps" => {
+                let f: u32 = args.next().context("--fps <n>")?.parse()?;
+                if !(24..=240).contains(&f) {
+                    bail!("--fps 24..240 aralığında olmalı, verilen: {f}");
+                }
+                o.fps = Some(f);
+            }
+            "--resolution" => {
+                let v = args.next().context("--resolution <GxY>")?;
+                o.resolution = Some(parse_resolution(&v)?);
+            }
+            "--scale" => {
+                let s: u32 = args.next().context("--scale <yüzde>")?.trim_end_matches('%').parse()?;
+                if !display::DPI_SCALES.contains(&s) {
+                    bail!("--scale {:?} değerlerinden biri olmalı, verilen: {s}", display::DPI_SCALES);
+                }
+                o.scale = Some(s);
+            }
+            "--no-audio" => o.audio = false,
+            "--no-pen" => o.pen = false,
+            "--no-touch" => o.touch = false,
+            "--gui" => o.gui = true,
+            "--connect" => o.connect = Some(parse_addr(&args.next().context("--connect <ip[:port]>")?)?),
+            "--restore-audio" => o.restore_audio = true,
+            "-v" | "--verbose" => o.verbose = true,
+            "--self-test" => o.self_test = true,
+            "--vdd-preset" => {
+                let v = args.next().context("--vdd-preset <GxY@Hz,...>")?;
+                o.vdd_preset = vdd::parse_modes(&v)?;
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            other => bail!("bilinmeyen argüman: {other}\n\n{USAGE}"),
+        }
+    }
+    Ok(o)
+}
+
+/// `WxH` (also `WXH`), even sizes within what encoders and the VDD accept.
+fn parse_resolution(v: &str) -> Result<(u32, u32)> {
+    let (w, h) = v.trim().split_once(['x', 'X']).with_context(|| format!("--resolution GxY bekleniyor, verilen: {v}"))?;
+    let (w, h): (u32, u32) = (w.trim().parse()?, h.trim().parse()?);
+    if !(640..=7680).contains(&w) || !(480..=4320).contains(&h) {
+        bail!("--resolution 640x480..7680x4320 aralığında olmalı, verilen: {v}");
+    }
+    Ok((w & !1, h & !1))
+}
+
+/// `ip` or `ip:port` (default port 27183).
+fn parse_addr(v: &str) -> Result<SocketAddr> {
+    let v = v.trim();
+    if let Ok(a) = v.parse::<SocketAddr>() {
+        return Ok(a);
+    }
+    let ip: std::net::IpAddr = v.parse().with_context(|| format!("--connect ip[:port] bekleniyor, verilen: {v}"))?;
+    Ok(SocketAddr::new(ip, cabledeck_protocol::PORT))
+}
+
+fn main() {
+    let opts = match parse_args() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e:#}");
+            std::process::exit(2);
+        }
+    };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(if opts.verbose { "debug" } else { "info" }))
+        .format_timestamp_millis()
+        .init();
+    if opts.restore_audio {
+        audio_route::restore_pending();
+        return;
+    }
+    if opts.gui {
+        status::enable();
+        status::emit(status::json!({"ev": "state", "state": "starting"}));
+    }
+    if !opts.vdd_preset.is_empty() {
+        match vdd::add_presets(&opts.vdd_preset) {
+            Ok(n) => log::info!("VDD: {n} değişiklik {} dosyasına yazıldı", vdd::settings_path().display()),
+            Err(e) => {
+                log::error!("{e:#}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Err(e) = run(opts) {
+        audio_route::restore_pending();
+        log::error!("{e:#}");
+        std::process::exit(1);
+    }
+}
+
+/// Emits `state` only when it changes.
+struct StateReporter(Option<&'static str>);
+
+impl StateReporter {
+    fn report(&mut self, state: &'static str) {
+        if self.0 == Some(state) {
+            return;
+        }
+        self.0 = Some(state);
+        log::info!("Durum: {state}");
+        let link = (state == "link").then_some("aoa");
+        status::emit(status::json!({"ev": "state", "state": state, "link": link}));
+    }
+
+    fn reset(&mut self) {
+        self.0 = None;
+    }
+}
+
+fn run(opts: Options) -> Result<()> {
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+    // A run that was killed may have left the virtual line as the default output.
+    audio_route::restore_pending();
+    ffenc::init(opts.verbose);
+    log::info!("cabledeck-host {} — FFmpeg {}", env!("CARGO_PKG_VERSION"), ffenc::version());
+    let compiled: Vec<&str> =
+        ffenc::Backend::PROBE_ORDER.iter().filter(|b| b.available()).map(|b| b.ffmpeg_name()).collect();
+    log::info!("FFmpeg kodlayıcıları: {} (seçim: {:?})", compiled.join(", "), opts.encoder);
+    if let gpu::EncoderChoice::Fixed(b) = opts.encoder {
+        if !b.available() {
+            log::warn!("FFmpeg derlemesinde {} yok", b.ffmpeg_name());
+        }
+    }
+    for a in gpu::enumerate_adapters()? {
+        log::info!("GPU: {} (vendor 0x{:04X})", a.name, a.vendor_id);
+    }
+    if opts.self_test {
+        return selftest::run(&opts);
+    }
+
+    // Legacy UD IDD (test-signed, fixed EDID serial): optional in auto mode, required with --display idd.
+    let driver = match opts.display {
+        DisplayChoice::Auto | DisplayChoice::Idd => match driver_ctl::Driver::open() {
+            Ok(d) => {
+                log::info!("UD IDD sürücüsü (legacy) bulundu");
+                Some(Arc::new(d))
+            }
+            Err(e) if opts.display == DisplayChoice::Idd => {
+                return Err(e.context("driver-idd/README.md'deki adımlarla sürücüyü kurun"));
+            }
+            Err(e) => {
+                log::debug!("UD IDD yok ({e:#}); VDD / ikincil ekran / ayna kullanılacak");
+                None
+            }
+        },
+        _ => None,
+    };
+    if let Some(driver) = &driver {
+        let _ = driver.remove_all(); // leftovers from a crashed run
+    }
+    let on_exit = {
+        let driver = driver.clone();
+        move || {
+            audio_route::restore_pending();
+            if let Some(d) = &driver {
+                let _ = d.remove_all();
+            }
+        }
+    };
+    if opts.gui {
+        status::exit_when_stdin_closes(on_exit.clone());
+    }
+    ctrlc::set_handler(move || {
+        log::info!("Kapanıyor");
+        on_exit();
+        std::process::exit(0);
+    })?;
+
+    let mut monitor = MonitorSlot::new();
+    let mut state = StateReporter(None);
+    let mut usb = aoa::Aoa::new();
+
+    loop {
+        monitor.expire(MONITOR_GRACE);
+
+        // USB (AOA2): the accessory pipe, after switching a connected phone / tablet; or --connect.
+        let (connected, present) = match opts.connect {
+            Some(addr) => match transport::connect_tcp(addr) {
+                Ok(s) => (Some(s), true),
+                Err(e) => {
+                    log::debug!("--connect {addr}: {e}");
+                    (None, false)
+                }
+            },
+            None => match usb.poll() {
+                aoa::Poll::Ready(link) => (Some(link), true),
+                aoa::Poll::Connected => (None, true),
+                aoa::Poll::Nothing => (None, false),
+            },
+        };
+
+        match connected {
+            Some(stream) => {
+                state.report("link");
+                match session::run(stream, driver.as_ref(), &opts, &mut monitor) {
+                    Ok(SessionEnd::NoHello) => log::debug!("bağlantı açıldı ama hello gelmedi; CableDeck uygulaması açık değil"),
+                    Ok(SessionEnd::Closed) => {
+                        status::emit(status::json!({"ev": "ended", "reason": "closed"}));
+                        state.reset();
+                    }
+                    Err(e) => {
+                        log::warn!("oturum: {e:#}");
+                        status::emit(status::json!({"ev": "error", "message": format!("{e:#}")}));
+                        state.reset();
+                    }
+                }
+                monitor.session_ended();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            None => {
+                state.report(if present { "link" } else { "waiting" });
+                // Wake up in time to detach a monitor whose grace period runs out.
+                let tick = monitor.time_left(MONITOR_GRACE).map_or(IDLE_TICK, |t| t.min(IDLE_TICK));
+                std::thread::sleep(tick.max(Duration::from_millis(100)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_resolution;
+
+    #[test]
+    fn resolution_parsing() {
+        assert_eq!(parse_resolution("1920x1080").unwrap(), (1920, 1080));
+        assert_eq!(parse_resolution(" 2801X1753 ").unwrap(), (2800, 1752), "rounded down to even");
+        for bad in ["1920", "x1080", "100x100", "1920x1080x1", "abcxdef"] {
+            assert!(parse_resolution(bad).is_err(), "{bad}");
+        }
+    }
+}

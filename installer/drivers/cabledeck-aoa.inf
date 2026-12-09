@@ -1,0 +1,43 @@
+; cabledeck-aoa.inf: binds the in-box WinUSB driver to an Android device in accessory mode
+; (AOA2: 18D1:2D00 accessory, 18D1:2D01 accessory + ADB, interface 0), so cabledeck-host opens
+; it without a driver prompt. No driver binary of its own: winusb.sys ships with Windows.
+; CableDeck-Setup.exe signs cabledeck-aoa.cat with a certificate made on that PC (its private
+; key is discarded right after) and installs the package with pnputil /add-driver.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = USBDevice
+ClassGuid   = {88BAE032-5A81-49f0-BC3D-A4FF138216D6}
+Provider    = %ManufacturerName%
+CatalogFile = cabledeck-aoa.cat
+DriverVer   = 12/10/2026,1.1.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64,NTarm64
+
+[Standard.NTamd64]
+%DeviceName% = USB_Install, USB\VID_18D1&PID_2D00
+%DeviceName% = USB_Install, USB\VID_18D1&PID_2D01&MI_00
+
+[Standard.NTarm64]
+%DeviceName% = USB_Install, USB\VID_18D1&PID_2D00
+%DeviceName% = USB_Install, USB\VID_18D1&PID_2D01&MI_00
+
+[USB_Install]
+Include = winusb.inf
+Needs   = WINUSB.NT
+
+[USB_Install.Services]
+Include = winusb.inf
+Needs   = WINUSB.NT.Services
+
+[USB_Install.HW]
+AddReg = Dev_AddReg
+
+[Dev_AddReg]
+HKR,,DeviceInterfaceGUIDs,0x10000,"{5C4E6B0A-3D7F-4A2E-9B61-0C0A1D2E3F40}"
+
+[Strings]
+ManufacturerName = "CableDeck"
+DeviceName       = "CableDeck USB Accessory (AOA2)"

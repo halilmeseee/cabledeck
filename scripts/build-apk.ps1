@@ -80,6 +80,14 @@ if ($Variant -eq 'Release' -and -not $env:UD_KEYSTORE) {
     $env:UD_KEY_ALIAS = 'usbdisplay'
     $env:UD_KEY_PASSWORD = $env:UD_KEYSTORE_PASSWORD
 }
+# app/build.gradle.kts (CableDeck) reads CD_KEYSTORE*: same values unless set explicitly.
+if ($Variant -eq 'Release') {
+    foreach ($n in 'KEYSTORE', 'KEYSTORE_PASSWORD', 'KEY_ALIAS', 'KEY_PASSWORD') {
+        if (-not (Get-Item "env:CD_$n" -ErrorAction SilentlyContinue)) {
+            Set-Item "env:CD_$n" (Get-Item "env:UD_$n" -ErrorAction SilentlyContinue).Value
+        }
+    }
+}
 
 # --- Build -----------------------------------------------------------------------------------
 $tasks = @('clean', "assemble$Variant")

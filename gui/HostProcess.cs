@@ -1,6 +1,6 @@
-// HostProcess: ud-host.exe run hidden with --gui. Its `@ud {json}` stdout lines become Status
-// events, everything else goes to %LOCALAPPDATA%\UsbDisplay\ud-host.log. ud-host lives in a
-// kill-on-close job object, so it never outlives this app.
+// HostProcess: cabledeck-host.exe run hidden with --gui. Its `@cd {json}` stdout lines become
+// Status events, everything else goes to %LOCALAPPDATA%\CableDeck\cabledeck-host.log. The host
+// lives in a kill-on-close job object, so it never outlives this app.
 
 using System;
 using System.Collections.Generic;
@@ -10,7 +10,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Web.Script.Serialization;
 
-namespace UsbDisplay
+namespace CableDeck
 {
     sealed class HostProcess
     {
@@ -48,7 +48,7 @@ namespace UsbDisplay
         static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
 
         const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
-        // adb.exe starts a long-lived adb server: let it outlive us like any adb server.
+        // Children that ask for breakaway (none of ours today) may leave the job silently.
         const uint JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x1000;
 
         // One job for the app's lifetime; Windows kills its processes when our last handle closes,
@@ -66,7 +66,7 @@ namespace UsbDisplay
             return job;
         }
 
-        public static readonly string LogPath = Path.Combine(Config.Dir, "ud-host.log");
+        public static readonly string LogPath = Path.Combine(Config.Dir, "cabledeck-host.log");
 
         Process proc;
         StreamWriter log;
@@ -80,18 +80,40 @@ namespace UsbDisplay
 
         public static string ExePath()
         {
-            var env = Environment.GetEnvironmentVariable("UD_HOST_EXE");
+            var env = Environment.GetEnvironmentVariable("CABLEDECK_HOST_EXE");
             if (!string.IsNullOrEmpty(env)) return env;
-            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ud-host.exe");
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "cabledeck-host.exe");
+        }
+
+        // Puts the default audio output back if a killed host left it on the virtual line
+        // (cabledeck-host --restore-audio; a no-op when nothing is pending). Blocking, short.
+        public static void RestoreAudio()
+        {
+            try
+            {
+                var exe = ExePath();
+                if (!File.Exists(exe)) return;
+                var psi = new ProcessStartInfo(exe, "--restore-audio")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = Path.GetDirectoryName(exe),
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null && !p.WaitForExit(5000)) p.Kill();
+                }
+            }
+            catch { }
         }
 
         public void Start(string arguments)
         {
             var exe = ExePath();
-            if (!File.Exists(exe)) throw new FileNotFoundException("ud-host.exe bulunamadı: " + exe);
+            if (!File.Exists(exe)) throw new FileNotFoundException("cabledeck-host.exe not found: " + exe);
             Directory.CreateDirectory(Config.Dir);
             log = new StreamWriter(LogPath, false, new UTF8Encoding(false)) { AutoFlush = true };
-            log.WriteLine("# " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  ud-host " + arguments);
+            log.WriteLine("# " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  cabledeck-host " + arguments);
             LastLogLine = null;
             var psi = new ProcessStartInfo(exe, arguments)
             {
@@ -118,7 +140,7 @@ namespace UsbDisplay
         void OnStdout(string line)
         {
             if (line == null) return;
-            if (!line.StartsWith("@ud ", StringComparison.Ordinal)) { WriteLog(line); return; }
+            if (!line.StartsWith("@cd ", StringComparison.Ordinal)) { WriteLog(line); return; }
             Dictionary<string, object> ev = null;
             try { ev = new JavaScriptSerializer().DeserializeObject(line.Substring(4)) as Dictionary<string, object>; }
             catch { }
@@ -144,12 +166,12 @@ namespace UsbDisplay
         {
             int code = 0;
             try { code = p.ExitCode; } catch { }
-            WriteLog("# ud-host çıktı (kod " + code + ")");
+            WriteLog("# cabledeck-host exited (code " + code + ")");
             // Only the current process counts: one that Stop() ended (restart, stop) is expected.
             if (ReferenceEquals(p, proc) && Exited != null) Exited(code, LastLogLine);
         }
 
-        // Asks ud-host to end (stdin "stop" + close), waits, kills it if it hangs. Blocking.
+        // Asks the host to end (stdin "stop" + close), waits, kills it if it hangs. Blocking.
         public void Stop()
         {
             var p = proc;

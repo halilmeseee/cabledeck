@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/ud-protocol", "crates/ud-host"]
+members = ["crates/cabledeck-protocol", "crates/cabledeck-host"]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 

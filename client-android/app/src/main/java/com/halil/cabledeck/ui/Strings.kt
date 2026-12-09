@@ -1,0 +1,107 @@
+package com.halil.cabledeck.ui
+
+import com.halil.cabledeck.data.AppLanguage
+
+data class CableDeckStrings(
+    val appName: String,
+    val tabHome: String,
+    val tabSettings: String,
+    val statusPcConnected: String,
+    val statusPcReady: String,
+    val statusAwaitingPermission: String,
+    val statusHandshaking: String,
+    val statusWaitingKeyframe: String,
+    val btnStartSharing: String,
+    val btnStopSharing: String,
+    val footerAoaReady: String,
+    val footerAoaPermissionNeeded: String,
+    val footerStreamingActive: String,
+    val footerErrorPrefix: String,
+    val cardStreamInputTitle: String,
+    val settingResolution: String,
+    val settingAudioTitle: String,
+    val settingAudioSubtitle: String,
+    val settingSPenTitle: String,
+    val settingSPenSubtitle: String,
+    val settingTouchTitle: String,
+    val settingTouchSubtitle: String,
+    val cardAppResourcesTitle: String,
+    val settingLanguageTitle: String,
+    val btnGithubRepo: String,
+    val btnReportIssue: String,
+    val cardAboutTitle: String,
+    val aboutSignature: String,
+    val canvasWaitingTitle: String,
+    val canvasWaitingSubtitle: String
+)
+
+private val TurkishStrings = CableDeckStrings(
+    appName = "CableDeck",
+    tabHome = "Ana Ekran",
+    tabSettings = "Ayarlar",
+    statusPcConnected = "PC Bağlı",
+    statusPcReady = "USB Kablosu Bekleniyor",
+    statusAwaitingPermission = "USB İzni Bekleniyor…",
+    statusHandshaking = "PC ile el sıkışılıyor…",
+    statusWaitingKeyframe = "İlk video karesi bekleniyor…",
+    btnStartSharing = "Paylaşımı Başlat",
+    btnStopSharing = "Paylaşımı Durdur",
+    footerAoaReady = "AOA2 tak-çalıştır hazır • USB kablosunu PC'ye bağlayın",
+    footerAoaPermissionNeeded = "Bağlantı için ekrandaki USB erişim iznini onaylayın",
+    footerStreamingActive = "Doğrudan USB AOA2 yayını aktif",
+    footerErrorPrefix = "Bağlantı hatası: ",
+    cardStreamInputTitle = "Yayın & Giriş",
+    settingResolution = "Çözünürlük",
+    settingAudioTitle = "Ses Aktarımı",
+    settingAudioSubtitle = "PC sesini cihaz hoparlörüne yönlendir",
+    settingSPenTitle = "S-Pen",
+    settingSPenSubtitle = "Kalem basıncı, eğim ve hover girdilerini ilet",
+    settingTouchTitle = "Dokunmatik",
+    settingTouchSubtitle = "Çoklu dokunmatik jestleri ilet",
+    cardAppResourcesTitle = "Uygulama & Kaynaklar",
+    settingLanguageTitle = "Dil / Language",
+    btnGithubRepo = "GitHub Deposu",
+    btnReportIssue = "Sorun Bildir",
+    cardAboutTitle = "Hakkında",
+    aboutSignature = "CableDeck v1.1.0 • Geliştirici: Halil Meşe",
+    canvasWaitingTitle = "PC USB bağlantısı bekleniyor",
+    canvasWaitingSubtitle = "AOA2 • Kablo takıldığında otomatik başlar"
+)
+
+private val EnglishStrings = CableDeckStrings(
+    appName = "CableDeck",
+    tabHome = "Home",
+    tabSettings = "Settings",
+    statusPcConnected = "PC Connected",
+    statusPcReady = "Waiting for USB Cable",
+    statusAwaitingPermission = "Waiting for USB Permission…",
+    statusHandshaking = "Handshaking with PC…",
+    statusWaitingKeyframe = "Waiting for initial keyframe…",
+    btnStartSharing = "Start Sharing",
+    btnStopSharing = "Stop Sharing",
+    footerAoaReady = "AOA2 plug-and-play ready • Connect USB cable to PC",
+    footerAoaPermissionNeeded = "Approve the USB accessory permission prompt to connect",
+    footerStreamingActive = "Direct USB AOA2 stream active",
+    footerErrorPrefix = "Connection error: ",
+    cardStreamInputTitle = "Stream & Input",
+    settingResolution = "Resolution",
+    settingAudioTitle = "Audio Routing",
+    settingAudioSubtitle = "Route PC audio to device speakers",
+    settingSPenTitle = "S-Pen",
+    settingSPenSubtitle = "Forward stylus pressure, tilt, and hover input",
+    settingTouchTitle = "Touch",
+    settingTouchSubtitle = "Forward multi-touch gestures",
+    cardAppResourcesTitle = "App & Resources",
+    settingLanguageTitle = "Dil / Language",
+    btnGithubRepo = "GitHub Repository",
+    btnReportIssue = "Report an Issue",
+    cardAboutTitle = "About",
+    aboutSignature = "CableDeck v1.1.0 • Developer: Halil Meşe",
+    canvasWaitingTitle = "Waiting for PC USB connection",
+    canvasWaitingSubtitle = "AOA2 • Starts automatically when USB cable is plugged in"
+)
+
+fun stringsFor(language: AppLanguage): CableDeckStrings = when (language) {
+    AppLanguage.TR -> TurkishStrings
+    AppLanguage.EN -> EnglishStrings
+}

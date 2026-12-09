@@ -1,20 +1,22 @@
-// UsbDisplay.exe: desktop control panel of USB Display Suite (C# 5, WinForms, .NET Framework 4,
-// built with the csc.exe that ships with Windows; see scripts\package-release.ps1).
+// CableDeck.exe: desktop control panel (C# 5, WinForms, .NET Framework 4, built with the
+// csc.exe that ships with Windows; see scripts\build-windows.ps1).
 //
-// - "Paylaşımı Başlat": enables the Virtual Display Driver device (Root\MttVDD), then runs
-//   ud-host.exe hidden (--gui) with the chosen resolution / scale / toggles and shows its live
-//   status (`@ud {json}` lines on its stdout, see host-windows/crates/ud-host/src/status.rs).
-// - "Paylaşımı Durdur", closing the window, logoff/shutdown: ud-host ends first (stdin closed),
-//   then the VDD device is disabled, so Windows returns to its own screens and no window is
-//   stranded on an invisible monitor. ud-host is in a kill-on-close job object and also exits
-//   when its stdin pipe breaks, so a crash of this app cannot leave it running; a VDD left
-//   enabled by a crash is switched off at the next start.
-// - Settings live in %LOCALAPPDATA%\UsbDisplay\config.json; ud-host's log in ud-host.log there.
+// - "Paylaşımı Başlat": with "Ekranı Genişlet" on, enables the Virtual Display Driver device
+//   (Root\MttVDD); then runs cabledeck-host.exe hidden (--gui) with the chosen resolution and
+//   toggles, and shows its live status (`@cd {json}` lines on its stdout, see
+//   host-windows\crates\cabledeck-host\src\status.rs).
+// - "Paylaşımı Durdur", closing the window, logoff/shutdown: the host ends first (stdin closed;
+//   it restores the default audio output on its way out), then the VDD device is disabled, so
+//   Windows returns to its own screens and no window is stranded on an invisible monitor. The
+//   host is in a kill-on-close job object and also exits when its stdin pipe breaks; whatever a
+//   crash leaves behind (VDD on, audio on the virtual line) is undone at the next start.
+// - Settings live in %LOCALAPPDATA%\CableDeck\config.json; the host's log in cabledeck-host.log there.
 //
 // Runs elevated (app.manifest): enabling / disabling a device needs administrator rights.
-
-// Sources: MainForm.cs (window), Controls.cs, ThemeManager.cs, Config.cs, HostProcess.cs,
-// AboutForm.cs, ..\common\VddController.cs, ..\common\ProcessRunner.cs.
+//
+// Sources: Program.cs, MainForm.cs, Strings.cs, Config.cs, HostProcess.cs, LinkProbe.cs,
+// ..\common\*.cs (Theme, Controls, VddController, ProcessRunner), generated BuildInfo.cs;
+// resources: assets\icon\cabledeck.ico, assets\brand\cabledeck-wordmark.png.
 
 using System;
 using System.Diagnostics;
@@ -22,15 +24,15 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
-using UsbDisplay.Common;
+using CableDeck.Common;
 
-namespace UsbDisplay
+namespace CableDeck
 {
     static class Program
     {
         static readonly string CrashLog = Path.Combine(Config.Dir, "gui-crash.log");
 
-        // Appends the exception to %LOCALAPPDATA%\UsbDisplay\gui-crash.log; never throws.
+        // Appends the exception to %LOCALAPPDATA%\CableDeck\gui-crash.log; never throws.
         static void LogCrash(string kind, Exception ex)
         {
             try
@@ -52,7 +54,7 @@ namespace UsbDisplay
         static void Main()
         {
             bool first;
-            using (var single = new Mutex(true, @"Global\UsbDisplayControlPanel", out first))
+            using (var single = new Mutex(true, @"Global\CableDeckControlPanel", out first))
             {
                 if (!first)
                 {
@@ -67,18 +69,19 @@ namespace UsbDisplay
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                // UI exceptions reach ThreadException (logged, shown, the app keeps running) instead of
-                // closing the window silently.
+                // UI exceptions reach ThreadException (logged, shown, the app keeps running) instead
+                // of closing the window silently.
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 AppDomain.CurrentDomain.UnhandledException += (s, e) =>
                 {
                     LogCrash("UnhandledException", e.ExceptionObject as Exception);
                     try { VddController.DisableIfEnabled(); } catch { }
+                    HostProcess.RestoreAudio();
                 };
                 Application.ThreadException += (s, e) =>
                 {
                     LogCrash("ThreadException", e.Exception);
-                    MessageBox.Show(e.Exception.Message + "\n\nAyrıntılar: " + CrashLog, "USB Display",
+                    MessageBox.Show(e.Exception.Message + "\n\n" + S.Format("err.details", CrashLog), "CableDeck",
                         MessageBoxButtons.OK, MessageBoxIcon.Error);
                 };
                 Application.Run(new MainForm());

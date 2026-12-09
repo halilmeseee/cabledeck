@@ -1,356 +1,528 @@
-// Main window. Everything is in TableLayoutPanel / FlowLayoutPanel cells, designed at 96 DPI and
-// scaled by AutoScaleMode.Dpi; no control has a fixed position. The UI changes only on events
-// (ud-host status lines, theme changes, user input): no polling timer.
+// Main window: top bar ("CableDeck" + Home / Settings tabs) over two pages.
+//   Home:     one status card (device mark, tablet name, connection state, "120 Hz" and GPU
+//             pills), the full-width start / stop button and a one-line status text.
+//   Settings: three cards: stream options, app & resources, about.
+// Layout is TableLayoutPanels designed at 96 DPI and scaled by AutoScaleMode.Dpi. The UI changes
+// only on events (host status lines, network / USB changes, user input): no polling timer.
 
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
+using System.Net.NetworkInformation;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
-using UsbDisplay.Common;
+using CableDeck.Common;
 
-namespace UsbDisplay
+namespace CableDeck
 {
     enum ShareState { Idle, Starting, Running, Stopping }
 
-    enum Tone { Muted, Busy, Ok, Error }
-
     class MainForm : Form
     {
-        // Design width (96 DPI units) of the window's client area.
-        const int DesignWidth = 440;
+        const string RepoUrl = "https://github.com/halilmeseee/cabledeck";
+        const string IssuesUrl = "https://github.com/halilmeseee/cabledeck/issues";
+        const int WM_DEVICECHANGE = 0x0219;
 
         readonly Config config = Config.Load();
         readonly HostProcess host = new HostProcess();
-        readonly TableLayoutPanel root;
-        readonly ShareButton share = new ShareButton();
-        readonly ThemedCombo resolution = new ThemedCombo(), scale = new ThemedCombo(), encoder = new ThemedCombo();
-        readonly ThemedCombo theme = new ThemedCombo();
-        readonly ToggleSwitch audio = new ToggleSwitch(), touch = new ToggleSwitch(), pen = new ToggleSwitch();
-        readonly Label stateText;
-        readonly Label tabletValue, modeValue, encoderValue, fpsValue, audioValue;
-        // Debounce of setting changes while sharing (one-shot, runs only after a change).
+        // Text setters re-run when the language changes.
+        readonly List<Action> texts = new List<Action>();
+
+        readonly TabButton homeTab = new TabButton(), settingsTab = new TabButton();
+        readonly Panel homePage, settingsPage;
+
+        // Home
+        readonly DeviceGlyph glyph = new DeviceGlyph();
+        readonly Label deviceName;
+        readonly StatusLine stateLine = new StatusLine();
+        readonly Pill hzPill = new Pill(), gpuPill = new Pill();
+        readonly PrimaryButton share = new PrimaryButton();
+        readonly Label statusText;
+
+        // Settings
+        readonly ThemedCombo resolution = new ThemedCombo(), language = new ThemedCombo();
+        readonly ToggleSwitch audio = new ToggleSwitch(), pen = new ToggleSwitch(), touch = new ToggleSwitch();
+        readonly Label aboutLine;
+        // System tray: the app icon while CableDeck runs; the tooltip carries the status line.
+        readonly NotifyIcon tray;
+
+        // Debounces setting changes while sharing (one-shot, runs only after a change); also the
+        // USB arrival debounce for the idle link probe.
         readonly System.Windows.Forms.Timer restartTimer = new System.Windows.Forms.Timer { Interval = 700 };
+        readonly System.Windows.Forms.Timer probeTimer = new System.Windows.Forms.Timer { Interval = 600 };
+
         ShareState state = ShareState.Idle;
-        Tone tone = Tone.Muted;
         bool closeWhenStopped;
-        bool sessionAudio;
-        bool muted;
-        string audioDevice;
+        bool loading = true;
+        // From the host (`@cd` events).
+        string hostState;             // starting | waiting | link
+        bool live;                    // a session is streaming
+        string tablet, gpu, gpuKind, gpuVendor;
+        int fps;
+        // An Android device is on the USB cable (LinkProbe), for the idle status line.
+        bool deviceUp;
+        // A one-off message instead of the state text (errors, reconnecting); cleared on the next change.
+        string message;
+        bool messageIsError;
 
         public MainForm()
         {
+            S.Language = config.Language;
             SuspendLayout(); // AutoScale (Dpi) runs at ResumeLayout, over the whole design
-            Text = "USB Display";
+            Text = "CableDeck";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            Ui.Dpi(this);
-            Font = Ui.Font(9.5f, FontStyle.Regular);
-            ClientSize = new Size(DesignWidth, 600);
-            try { Icon = Icon.ExtractAssociatedIcon(typeof(MainForm).Assembly.Location); } catch { }
-            ThemeManager.Mode = ThemeManager.FromConfig(config.Theme);
-            // Own font on the drop-downs, set before layout: their ItemHeight (and so height) is
-            // final from the start instead of changing once the handles exist.
-            foreach (var c in new[] { resolution, scale, encoder, theme }) c.Font = Ui.Font(9.5f, FontStyle.Regular);
+            BackColor = Theme.Back;
+            ForeColor = Theme.Text;
+            Theme.Dpi(this);
+            Font = Theme.Font(9.75f, FontStyle.Regular);
+            ClientSize = new Size(500, 640);
+            try { Icon = Theme.AppIcon(new Size(32, 32)); } catch { }
+            tray = new NotifyIcon { Text = "CableDeck", Visible = true };
+            try { tray.Icon = Theme.AppIcon(SystemInformation.SmallIconSize); } catch { }
+            var trayMenu = new ContextMenuStrip();
+            var trayShow = trayMenu.Items.Add("");
+            var trayExit = trayMenu.Items.Add("");
+            trayShow.Click += (s, e) => ShowFromTray();
+            trayExit.Click += (s, e) => Close();
+            texts.Add(() => { trayShow.Text = S.Get("tray.show"); trayExit.Text = S.Get("tray.exit"); });
+            tray.ContextMenuStrip = trayMenu;
+            tray.DoubleClick += (s, e) => ShowFromTray();
 
-            root = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                ColumnCount = 1,
-                Padding = new Padding(16, 12, 16, 6),
-                BackColor = Color.Transparent,
-            };
+            deviceName = Theme.Label("", Theme.Semibold(15f), Theme.Text);
+            statusText = Theme.Label("", Theme.Font(9.25f, FontStyle.Regular), Theme.Muted);
+            aboutLine = Theme.Label("", Theme.Font(9.75f, FontStyle.Regular), Theme.Text);
+            foreach (var c in new[] { resolution, language }) c.Font = Theme.Font(9.75f, FontStyle.Regular);
+
+            var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty, Padding = Padding.Empty };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            root.Controls.Add(BuildHeader());
-            root.Controls.Add(BuildSettings());
-            root.Controls.Add(BuildToggles());
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            root.Controls.Add(BuildTopBar(), 0, 0);
+            root.Controls.Add(new Panel { Dock = DockStyle.Fill, Height = 1, Margin = Padding.Empty, BackColor = Theme.Card }, 0, 1);
 
-            share.Size = new Size(136, 136);
-            share.Anchor = AnchorStyles.None;
-            share.Margin = new Padding(0, 4, 0, 2);
-            share.Font = Ui.Font(11f, FontStyle.Bold);
-            share.Click += (s, e) => ToggleSharing();
-            root.Controls.Add(share);
-
-            stateText = Ui.Label("Paylaşım kapalı", 10f, FontStyle.Regular, TextRole.Muted);
-            stateText.Anchor = AnchorStyles.Left | AnchorStyles.Right; // centred, wraps when long
-            stateText.TextAlign = ContentAlignment.MiddleCenter;
-            stateText.Margin = new Padding(0, 2, 0, 8);
-            root.Controls.Add(stateText);
-
-            var status = new Card { ColumnCount = 2 };
-            status.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            status.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            tabletValue = AddStatusRow(status, "Tablet");
-            modeValue = AddStatusRow(status, "Çözünürlük");
-            encoderValue = AddStatusRow(status, "Kodlayıcı");
-            fpsValue = AddStatusRow(status, "Kare hızı");
-            audioValue = AddStatusRow(status, "Ses");
-            root.Controls.Add(status);
-            for (int i = 0; i < root.Controls.Count; i++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var content = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Back };
+            homePage = BuildHome();
+            settingsPage = BuildSettings();
+            content.Controls.Add(homePage);
+            content.Controls.Add(settingsPage);
+            root.Controls.Add(content, 0, 2);
             Controls.Add(root);
 
-            // The window is as tall as its content (wrapped text, larger fonts): no clipping.
-            root.Layout += (s, e) => FitHeight();
-
-            resolution.SelectedIndexChanged += (s, e) => SettingsChanged();
-            scale.SelectedIndexChanged += (s, e) => SettingsChanged();
-            encoder.SelectedIndexChanged += (s, e) => SettingsChanged();
-            audio.CheckedChanged += (s, e) => SettingsChanged();
-            touch.CheckedChanged += (s, e) => SettingsChanged();
-            pen.CheckedChanged += (s, e) => SettingsChanged();
-            theme.SelectedIndexChanged += (s, e) =>
+            homeTab.Click += (s, e) => ShowPage(true);
+            settingsTab.Click += (s, e) => ShowPage(false);
+            share.Click += (s, e) => ToggleSharing();
+            resolution.SelectedIndexChanged += (s, e) => SettingsChanged(true);
+            audio.CheckedChanged += (s, e) => SettingsChanged(true);
+            pen.CheckedChanged += (s, e) => SettingsChanged(true);
+            touch.CheckedChanged += (s, e) => SettingsChanged(true);
+            language.SelectedIndexChanged += (s, e) =>
             {
-                ThemeManager.Mode = (ThemeMode)Math.Max(0, theme.SelectedIndex);
-                config.Theme = ThemeManager.ToConfig(ThemeManager.Mode);
+                if (loading) return;
+                config.Language = S.Languages[Math.Max(0, language.SelectedIndex)];
                 config.Save();
+                S.Language = config.Language;
+                ApplyTexts();
             };
             restartTimer.Tick += (s, e) => { restartTimer.Stop(); RestartHost(); };
+            probeTimer.Tick += (s, e) => { probeTimer.Stop(); Probe(); };
 
             host.Status += ev => UI(() => OnHostStatus(ev));
             host.Exited += (code, last) => UI(() => OnHostExited(code, last));
             SessionEndingEventHandler sessionEnding = (s, e) => StopBlocking();
             SystemEvents.SessionEnding += sessionEnding;
-            Disposed += (s, e) => { SystemEvents.SessionEnding -= sessionEnding; restartTimer.Dispose(); };
-            ThemeManager.Watch(this);
-            ThemeManager.Bind(this, ApplyTheme);
-            ClearStatus();
+            NetworkAddressChangedEventHandler netChanged = (s, e) => UI(() => { probeTimer.Stop(); probeTimer.Start(); });
+            NetworkChange.NetworkAddressChanged += netChanged;
+            Disposed += (s, e) =>
+            {
+                SystemEvents.SessionEnding -= sessionEnding;
+                NetworkChange.NetworkAddressChanged -= netChanged;
+                restartTimer.Dispose();
+                probeTimer.Dispose();
+                tray.Visible = false;
+                tray.Dispose();
+                trayMenu.Dispose();
+            };
+
+            ShowPage(true);
+            ApplyTexts();
+            loading = false;
             ResumeLayout(false);
             PerformLayout();
         }
 
-        // Logo | title over subtitle | theme selector | (i)
-        Control BuildHeader()
+        // ---- Layout ---------------------------------------------------------------------------
+
+        Control BuildTopBar()
         {
-            var header = new TableLayoutPanel
+            var bar = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 4,
                 RowCount = 1,
-                BackColor = Color.Transparent,
-                Margin = new Padding(0, 0, 0, 10),
-            };
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-
-            var logo = new PictureBox
-            {
-                Image = Icon != null ? new Icon(Icon, 32, 32).ToBitmap() : null,
-                SizeMode = PictureBoxSizeMode.Zoom,
-                Size = new Size(34, 34),
-                Anchor = AnchorStyles.None,
-                Margin = new Padding(0, 0, 10, 0),
-                BackColor = Color.Transparent,
-            };
-            var titles = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 1,
-                RowCount = 2,
-                BackColor = Color.Transparent,
+                Padding = new Padding(18, 12, 18, 12),
                 Margin = Padding.Empty,
+                BackColor = Theme.Back,
             };
-            titles.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            var title = Ui.Label("USB Display", 15f, FontStyle.Bold, TextRole.Title);
-            title.Margin = Padding.Empty;
-            var subtitle = Ui.Label("Tablet: ikinci ekran, ses ve kalem", 8.5f, FontStyle.Regular, TextRole.Muted);
-            subtitle.Margin = Padding.Empty;
-            subtitle.Anchor = AnchorStyles.Left | AnchorStyles.Right; // wraps instead of overlapping
-            titles.Controls.Add(title, 0, 0);
-            titles.Controls.Add(subtitle, 0, 1);
-
-            theme.Dock = DockStyle.None;
-            theme.Anchor = AnchorStyles.None;
-            theme.Width = 96;
-            theme.Margin = new Padding(8, 0, 6, 0);
-            theme.Items.AddRange(ThemeManager.ModeNames);
-            theme.SelectedIndex = (int)ThemeManager.Mode;
-            theme.AccessibleName = "Tema";
-
-            var info = new InfoButton { Anchor = AnchorStyles.None, Margin = Padding.Empty, AccessibleName = "Hakkında" };
-            info.Click += (s, e) => ShowAbout();
-
-            header.Controls.Add(logo, 0, 0);
-            header.Controls.Add(titles, 1, 0);
-            header.Controls.Add(theme, 2, 0);
-            header.Controls.Add(info, 3, 0);
-            return header;
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            var title = new Wordmark { Font = Theme.Font(12f, FontStyle.Regular), Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 16, 0) };
+            foreach (var t in new[] { homeTab, settingsTab })
+            {
+                t.Font = Theme.Font(9.75f, FontStyle.Regular);
+                t.Anchor = AnchorStyles.Left;
+                t.Margin = new Padding(0, 0, 4, 0);
+            }
+            Bind(homeTab, "tab.home");
+            Bind(settingsTab, "tab.settings");
+            bar.Controls.Add(title, 0, 0);
+            bar.Controls.Add(homeTab, 1, 0);
+            bar.Controls.Add(settingsTab, 2, 0);
+            return bar;
         }
 
-        // Two rows: [Çözünürlük | Ölçek], [Kodlayıcı (both columns)].
-        Control BuildSettings()
+        Panel BuildHome()
         {
-            var card = new Card { ColumnCount = 2 };
-            card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
-            card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
+            var page = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3,
+                Padding = new Padding(20, 20, 20, 14),
+                Margin = Padding.Empty,
+                BackColor = Theme.Back,
+            };
+            page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            page.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            page.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            page.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            foreach (var r in Config.Resolutions) resolution.Items.Add(Config.ResolutionLabel(r));
+            // Status card: content centred vertically between two flexible rows.
+            var card = new Card { AutoSize = false, Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6, Margin = new Padding(0, 0, 0, 16) };
+            card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            card.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            for (int i = 0; i < 4; i++) card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            card.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+
+            glyph.Font = Theme.Font(13f, FontStyle.Regular);
+            glyph.Anchor = AnchorStyles.None;
+            glyph.Margin = new Padding(0, 0, 0, 18);
+            deviceName.Anchor = AnchorStyles.None;
+            deviceName.Margin = new Padding(0, 0, 0, 6);
+            stateLine.Font = Theme.Font(10f, FontStyle.Regular);
+            stateLine.Anchor = AnchorStyles.None;
+            stateLine.Margin = new Padding(0, 0, 0, 14);
+
+            var pills = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = false,
+                Anchor = AnchorStyles.None,
+                Margin = Padding.Empty,
+                BackColor = Color.Transparent,
+            };
+            foreach (var p in new[] { hzPill, gpuPill })
+            {
+                p.Font = Theme.Semibold(9f);
+                p.Margin = new Padding(4, 0, 4, 0);
+                p.Shown = false;
+            }
+            hzPill.Text = Config.RefreshHz + " Hz";
+            hzPill.Tint = Theme.Muted;
+            gpuPill.Text = "GPU";
+            pills.Controls.Add(hzPill);
+            pills.Controls.Add(gpuPill);
+
+            card.Controls.Add(glyph, 0, 1);
+            card.Controls.Add(deviceName, 0, 2);
+            card.Controls.Add(stateLine, 0, 3);
+            card.Controls.Add(pills, 0, 4);
+
+            share.Font = Theme.Semibold(11f);
+            share.Height = 46;
+            share.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            share.Margin = new Padding(0, 0, 0, 10);
+
+            statusText.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            statusText.TextAlign = ContentAlignment.MiddleCenter;
+            statusText.AutoEllipsis = true;
+
+            page.Controls.Add(card, 0, 0);
+            page.Controls.Add(share, 0, 1);
+            page.Controls.Add(statusText, 0, 2);
+            return page;
+        }
+
+        Panel BuildSettings()
+        {
+            var page = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty, Padding = new Padding(20, 16, 20, 4), BackColor = Theme.Back };
+            var stack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                Margin = Padding.Empty,
+                BackColor = Theme.Back,
+            };
+            stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            // 1) Stream
+            var stream = NewCard("card.stream");
+            for (int i = 0; i < Config.Resolutions.Length; i++) resolution.Items.Add(Config.ResolutionLabel(Config.Resolutions[i]));
             resolution.SelectedIndex = Math.Max(0, Array.IndexOf(Config.Resolutions, config.Resolution));
-            foreach (var s in Config.Scales) scale.Items.Add("%" + s);
-            scale.SelectedIndex = Math.Max(0, Array.IndexOf(Config.Scales, config.Scale));
-            encoder.Items.AddRange(Config.EncoderNames);
-            encoder.SelectedIndex = Math.Max(0, Array.IndexOf(Config.Encoders, config.Encoder));
+            resolution.Width = 150;
+            AddRow(stream, "res.title", "res.desc", resolution);
+            audio.Checked = config.Audio;
+            AddRow(stream, "audio.title", "audio.desc", audio);
+            pen.Checked = config.Pen;
+            AddRow(stream, "pen.title", "pen.desc", pen);
+            touch.Checked = config.Touch;
+            AddRow(stream, "touch.title", "touch.desc", touch);
 
-            card.Controls.Add(Field("Çözünürlük ve Hz", resolution, new Padding(0, 0, 8, 8)), 0, 0);
-            card.Controls.Add(Field("Ekran ölçeği", scale, new Padding(0, 0, 0, 8)), 1, 0);
-            var enc = Field("Kodlayıcı", encoder, Padding.Empty);
-            card.Controls.Add(enc, 0, 1);
-            card.SetColumnSpan(enc, 2);
-            return card;
-        }
-
-        // Caption above a drop-down, as one cell.
-        static Control Field(string caption, ComboBox combo, Padding margin)
-        {
-            var t = new TableLayoutPanel
+            // 2) App & resources
+            var app = NewCard("card.app");
+            language.Items.AddRange(S.LanguageNames);
+            language.SelectedIndex = Math.Max(0, Array.IndexOf(S.Languages, config.Language));
+            language.Width = 150;
+            AddRow(app, "lang.title", "lang.desc", language);
+            var links = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 1,
-                RowCount = 2,
+                ColumnCount = 2,
+                RowCount = 1,
+                Margin = new Padding(0, 10, 0, 0),
                 BackColor = Color.Transparent,
-                Margin = margin,
             };
-            t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            var l = Ui.Label(caption, 8.5f, FontStyle.Regular, TextRole.Muted);
-            l.Margin = new Padding(0, 0, 0, 3);
-            t.Controls.Add(l, 0, 0);
-            t.Controls.Add(combo, 0, 1);
-            return t;
+            links.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            links.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            var github = new SecondaryButton { Height = 36, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(0, 0, 5, 0) };
+            var issue = new SecondaryButton { Height = 36, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(5, 0, 0, 0) };
+            Bind(github, "link.github");
+            Bind(issue, "link.issue");
+            github.Click += (s, e) => Theme.Open(RepoUrl);
+            issue.Click += (s, e) => Theme.Open(IssuesUrl);
+            links.Controls.Add(github, 0, 0);
+            links.Controls.Add(issue, 1, 0);
+            int row = app.RowCount;
+            app.RowCount = row + 1;
+            app.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            app.Controls.Add(links, 0, row);
+            app.SetColumnSpan(links, 2);
+
+            // 3) About
+            var about = NewCard("card.about");
+            row = about.RowCount;
+            about.RowCount = row + 1;
+            about.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            aboutLine.Margin = new Padding(0, 2, 0, 0);
+            texts.Add(() => aboutLine.Text = S.Format("about.line", BuildInfo.Version));
+            about.Controls.Add(aboutLine, 0, row);
+            about.SetColumnSpan(aboutLine, 2);
+
+            stack.Controls.Add(stream);
+            stack.Controls.Add(app);
+            stack.Controls.Add(about);
+            for (int i = 0; i < 3; i++) stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            page.Controls.Add(stack);
+            return page;
         }
 
-        // One row per switch: text on the left, switch on the right.
-        Control BuildToggles()
+        Card NewCard(string titleKey)
         {
-            var card = new Card { ColumnCount = 2 };
+            var card = new Card { ColumnCount = 2, RowCount = 1 };
             card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             card.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            AddToggle(card, audio, "Ses aktarımı", config.Audio);
-            AddToggle(card, touch, "Dokunmatik", config.Touch);
-            AddToggle(card, pen, "S-Pen (kalem)", config.Pen);
+            card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var title = Theme.Label("", Theme.Semibold(10.5f), Theme.Text);
+            title.Margin = new Padding(0, 0, 0, 6);
+            Bind(title, titleKey);
+            card.Controls.Add(title, 0, 0);
+            card.SetColumnSpan(title, 2);
             return card;
         }
 
-        static void AddToggle(TableLayoutPanel card, ToggleSwitch t, string text, bool value)
+        // A setting row: title over a muted description on the left, the control on the right.
+        void AddRow(Card card, string titleKey, string descKey, Control control)
         {
             int row = card.RowCount;
             card.RowCount = row + 1;
             card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            t.Checked = value;
-            t.Anchor = AnchorStyles.Right;
-            t.Margin = new Padding(8, 3, 0, 3);
-            t.AccessibleName = text;
-            var name = Ui.Label(text, 9.5f, FontStyle.Regular, TextRole.Text);
-            name.Anchor = AnchorStyles.Left | AnchorStyles.Right; // wraps, never runs under the switch
-            name.Margin = new Padding(0, 3, 0, 3);
-            name.Cursor = Cursors.Hand;
-            name.Click += (s, e) => t.Checked = !t.Checked;
-            card.Controls.Add(name, 0, row);
-            card.Controls.Add(t, 1, row);
-        }
-
-        static Label AddStatusRow(TableLayoutPanel card, string name)
-        {
-            int row = card.RowCount;
-            card.RowCount = row + 1;
-            card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            var n = Ui.Label(name, 9.5f, FontStyle.Regular, TextRole.Muted);
-            n.Anchor = AnchorStyles.Left;
-            n.Margin = new Padding(0, 1, 12, 1);
-            var v = Ui.Label("—", 9.5f, FontStyle.Bold, TextRole.Text);
-            v.Anchor = AnchorStyles.Left | AnchorStyles.Right; // long device names wrap
-            v.TextAlign = ContentAlignment.MiddleRight;
-            v.Margin = new Padding(0, 1, 0, 1);
-            card.Controls.Add(n, 0, row);
-            card.Controls.Add(v, 1, row);
-            return v;
-        }
-
-        void FitHeight()
-        {
-            // Minimized, or 0-size mid-resize / DPI move: nothing to measure (and GDI+ would throw).
-            if (root == null || !IsHandleCreated || WindowState == FormWindowState.Minimized
-                || ClientSize.Width <= 2 || ClientSize.Height <= 2) return;
-            int h = root.GetPreferredSize(new Size(ClientSize.Width, 0)).Height;
-            // Taller than the screen (huge text scale on a small display): fit and scroll instead.
-            int max = Screen.FromControl(this).WorkingArea.Height - (Height - ClientSize.Height);
-            root.AutoScroll = h > max;
-            if (h > max) h = max;
-            if (h > 0 && h != ClientSize.Height) ClientSize = new Size(ClientSize.Width, h);
-        }
-
-        protected override void OnLoad(EventArgs e)
-        {
-            base.OnLoad(e);
-            // Drop-downs get their final height (ItemHeight) only once their handles exist: lay the
-            // panels out again, innermost first, so every row fits its content.
-            Relayout(root);
-            FitHeight();
-        }
-
-        static void Relayout(Control c)
-        {
-            foreach (Control child in c.Controls) Relayout(child);
-            if (c is TableLayoutPanel || c is FlowLayoutPanel) c.PerformLayout();
-        }
-
-        void ApplyTheme()
-        {
-            var p = ThemeManager.Current;
-            BackColor = p.Back;
-            ForeColor = p.Text;
-            Ui.Apply(this);
-            stateText.ForeColor = ToneColor(tone);
-            if (IsHandleCreated) ThemeManager.ApplyTitleBar(Handle);
-            Invalidate(true);
-        }
-
-        static Color ToneColor(Tone t)
-        {
-            var p = ThemeManager.Current;
-            switch (t)
+            var text = new TableLayoutPanel
             {
-                case Tone.Busy: return p.Warn;
-                case Tone.Ok: return p.Ok;
-                case Tone.Error: return p.Error;
-                default: return p.Muted;
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 2,
+                Margin = new Padding(0, 5, 12, 5),
+                BackColor = Color.Transparent,
+            };
+            text.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            var title = Theme.Label("", Theme.Font(9.75f, FontStyle.Regular), Theme.Text);
+            var desc = Theme.Label("", Theme.Font(8.5f, FontStyle.Regular), Theme.Muted);
+            desc.Anchor = AnchorStyles.Left | AnchorStyles.Right; // wraps instead of running under the control
+            desc.Margin = new Padding(0, 1, 0, 0);
+            Bind(title, titleKey);
+            Bind(desc, descKey);
+            text.Controls.Add(title, 0, 0);
+            text.Controls.Add(desc, 0, 1);
+            control.Anchor = AnchorStyles.Right;
+            control.Margin = new Padding(0, 5, 0, 5);
+            var toggle = control as ToggleSwitch;
+            if (toggle != null)
+            {
+                title.Cursor = Cursors.Hand;
+                title.Click += (s, e) => toggle.Checked = !toggle.Checked;
+                texts.Add(() => toggle.AccessibleName = S.Get(titleKey));
+            }
+            card.Controls.Add(text, 0, row);
+            card.Controls.Add(control, 1, row);
+        }
+
+        void Bind(Control c, string key)
+        {
+            texts.Add(() => c.Text = S.Get(key));
+        }
+
+        void ApplyTexts()
+        {
+            foreach (var t in texts) t();
+            RefreshHome();
+        }
+
+        void ShowPage(bool home)
+        {
+            homeTab.Selected = home;
+            settingsTab.Selected = !home;
+            homePage.Visible = home;
+            settingsPage.Visible = !home;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Theme.DarkTitleBar(Handle);
+        }
+
+        // ---- Status -------------------------------------------------------------------------------
+
+        void RefreshHome()
+        {
+            // Name from the device's HELLO (manufacturer + model); empty: "Android Cihaz".
+            var name = live ? (string.IsNullOrEmpty(tablet) ? S.Get("device.android") : tablet)
+                : !string.IsNullOrEmpty(config.LastTablet) ? config.LastTablet : S.Get("device.none");
+            deviceName.Text = name;
+            deviceName.ForeColor = live ? Theme.Text : Theme.Muted;
+            glyph.Linked = live;
+
+            if (live) { stateLine.Dot = Theme.Ok; stateLine.Text = S.Get("state.connected"); }
+            else if (state == ShareState.Running || state == ShareState.Starting) { stateLine.Dot = Theme.Busy; stateLine.Text = S.Get("state.connecting"); }
+            else { stateLine.Dot = Theme.Off; stateLine.Text = S.Get("state.offline"); }
+
+            hzPill.Shown = live;
+            gpuPill.Shown = live && !string.IsNullOrEmpty(gpu);
+            if (live)
+            {
+                hzPill.Text = (fps > 0 ? fps : Config.RefreshHz) + " Hz";
+                gpuPill.Text = gpu + " • " + gpuKind;
+                gpuPill.Tint = gpuVendor == "intel" ? Theme.Intel : gpuVendor == "nvidia" ? Theme.Nvidia
+                    : gpuVendor == "amd" ? Theme.Amd : Theme.Muted;
+            }
+
+            share.Text = S.Get(state == ShareState.Running || state == ShareState.Stopping ? "share.stop" : "share.start");
+            share.Enabled = state == ShareState.Idle || state == ShareState.Running;
+
+            statusText.ForeColor = message != null && messageIsError ? Theme.Error : Theme.Muted;
+            statusText.Text = message ?? StateText();
+            var tip = "CableDeck • " + (live ? name : statusText.Text);
+            tray.Text = tip.Length > 63 ? tip.Substring(0, 62) + "…" : tip;
+        }
+
+        void ShowFromTray()
+        {
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        string StateText()
+        {
+            switch (state)
+            {
+                case ShareState.Starting: return S.Get("line.starting");
+                case ShareState.Stopping: return S.Get("line.stopping");
+                case ShareState.Running:
+                    if (live) return S.Get("line.live");
+                    if (hostState == "link") return S.Get("line.link");
+                    if (hostState == "waiting") return S.Get("line.waiting");
+                    return S.Get("line.starting");
+                default:
+                    return S.Get(deviceUp ? "line.ready" : "line.noLink");
             }
         }
 
-        void ShowStatus(string text, Tone t)
+        void Say(string text, bool error)
         {
-            tone = t;
-            stateText.Text = text;
-            stateText.ForeColor = ToneColor(t);
+            message = text;
+            messageIsError = error;
+            RefreshHome();
         }
 
-        void ShowAbout()
+        void ClearSession()
         {
-            using (var f = new AboutForm(Icon)) f.ShowDialog(this);
+            live = false;
+            hostState = null;
+            tablet = gpu = gpuKind = gpuVendor = null;
+            fps = 0;
         }
+
+        // Idle device probe (an Android device on the USB cable), off the UI thread.
+        void Probe()
+        {
+            Background(() =>
+            {
+                var up = LinkProbe.DeviceConnected();
+                UI(() => { deviceUp = up; if (state == ShareState.Idle) RefreshHome(); });
+            }, null);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg == WM_DEVICECHANGE && !loading)
+            {
+                probeTimer.Stop();
+                probeTimer.Start();
+            }
+        }
+
+        // ---- Sharing ------------------------------------------------------------------------------
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            // A crash of a previous run may have left the virtual monitor on: switch it off.
-            if (Process.GetProcessesByName("ud-host").Length == 0)
-                Background(() => VddController.DisableIfEnabled(), null);
+            Probe();
+            // A crash of a previous run may have left the virtual monitor on or the default
+            // audio output on the virtual line: put both back.
+            if (System.Diagnostics.Process.GetProcessesByName("cabledeck-host").Length == 0)
+                Background(() => { VddController.DisableIfEnabled(); HostProcess.RestoreAudio(); }, null);
         }
 
         void UI(Action a)
         {
-            if (IsDisposed) return;
+            if (IsDisposed || !IsHandleCreated) return;
             try { BeginInvoke(a); } catch (InvalidOperationException) { }
         }
 
@@ -369,32 +541,28 @@ namespace UsbDisplay
         void ReadSettings()
         {
             config.Resolution = Config.Resolutions[Math.Max(0, resolution.SelectedIndex)];
-            config.Scale = Config.Scales[Math.Max(0, scale.SelectedIndex)];
-            config.Encoder = Config.Encoders[Math.Max(0, encoder.SelectedIndex)];
             config.Audio = audio.Checked;
-            config.Touch = touch.Checked;
             config.Pen = pen.Checked;
+            config.Touch = touch.Checked;
         }
 
-        void SettingsChanged()
+        void SettingsChanged(bool restart)
         {
+            if (loading) return;
             ReadSettings();
             config.Save();
-            // While sharing, apply by restarting ud-host (the virtual monitor stays on).
-            if (state == ShareState.Running)
+            // While sharing, apply by restarting the host (the virtual monitor stays on).
+            if (restart && state == ShareState.Running)
             {
                 restartTimer.Stop();
                 restartTimer.Start();
             }
         }
 
-        void SetState(ShareState s, string text, Tone t)
+        void SetState(ShareState s)
         {
             state = s;
-            share.Enabled = s == ShareState.Idle || s == ShareState.Running;
-            share.Active = s == ShareState.Running || s == ShareState.Stopping;
-            share.Caption = s == ShareState.Idle || s == ShareState.Starting ? "Paylaşımı\nBaşlat" : "Paylaşımı\nDurdur";
-            ShowStatus(text, t);
+            RefreshHome();
             // Window closed while starting / stopping: finish the shutdown once that settles.
             if (closeWhenStopped)
             {
@@ -403,75 +571,68 @@ namespace UsbDisplay
             }
         }
 
-        void ClearStatus()
-        {
-            tabletValue.Text = "—";
-            modeValue.Text = "—";
-            encoderValue.Text = "—";
-            fpsValue.Text = "—";
-            sessionAudio = false;
-            muted = false;
-            audioDevice = null;
-            UpdateAudioText();
-        }
-
-        void UpdateAudioText()
-        {
-            if (!config.Audio) audioValue.Text = "Kapalı";
-            else if (state != ShareState.Running || tabletValue.Text == "—") audioValue.Text = "Açık (bağlantı bekleniyor)";
-            else if (!sessionAudio) audioValue.Text = "Yok";
-            else if (muted) audioValue.Text = "Windows'ta sessiz";
-            else audioValue.Text = "Açık" + (audioDevice != null ? " — " + audioDevice : "");
-        }
-
         void ToggleSharing()
         {
             if (state == ShareState.Idle) StartSharing();
             else if (state == ShareState.Running) StopSharing(null);
         }
 
+        // The VDD monitor is switched on while sharing; whether Windows extends or duplicates onto
+        // it is the user's choice (Win+P). Returns a warning to show, or null.
+        string PrepareDisplay()
+        {
+            switch (VddController.State())
+            {
+                case VddState.Disabled: VddController.SetEnabled(true); return null;
+                case VddState.Missing: return S.Get("line.noVdd");
+                default: return null;
+            }
+        }
+
         void StartSharing()
         {
             ReadSettings();
             config.Save();
-            SetState(ShareState.Starting, "Sanal ekran açılıyor…", Tone.Busy);
-            ClearStatus();
+            message = null;
+            ClearSession();
+            SetState(ShareState.Starting);
             string warning = null;
             Background(() =>
             {
-                switch (VddController.State())
-                {
-                    case VddState.Disabled: VddController.SetEnabled(true); break;
-                    case VddState.Missing: warning = "Sanal ekran sürücüsü kurulu değil: ana ekran yansıtılacak"; break;
-                }
+                warning = PrepareDisplay();
                 host.Start(config.HostArguments());
             }, error =>
             {
                 if (error != null)
                 {
-                    SetState(ShareState.Idle, "Başlatılamadı: " + error.Message, Tone.Error);
+                    message = S.Format("err.start", error.Message);
+                    messageIsError = true;
+                    SetState(ShareState.Idle);
                     Background(() => { host.Stop(); VddController.DisableIfEnabled(); }, null);
                     return;
                 }
-                SetState(ShareState.Running, warning ?? "Başlatılıyor…", Tone.Busy);
-                UpdateAudioText();
+                message = warning;
+                messageIsError = false;
+                SetState(ShareState.Running);
             });
         }
 
-        // then: runs on the UI thread once ud-host is down and the virtual monitor is off.
+        // then: runs on the UI thread once the host is down and the virtual monitor is off.
         void StopSharing(Action then)
         {
             restartTimer.Stop();
-            SetState(ShareState.Stopping, "Durduruluyor…", Tone.Busy);
+            message = null;
+            SetState(ShareState.Stopping);
             Background(() =>
             {
-                host.Stop();
+                host.Stop(); // the host restores the default audio output on its way out
                 VddController.DisableIfEnabled();
             }, error =>
             {
-                ClearStatus();
-                if (error == null) SetState(ShareState.Idle, "Paylaşım kapalı", Tone.Muted);
-                else SetState(ShareState.Idle, "Sanal ekran kapatılamadı: " + error.Message, Tone.Error);
+                ClearSession();
+                if (error != null) { message = S.Format("err.vdd", error.Message); messageIsError = true; }
+                SetState(ShareState.Idle);
+                Probe();
                 if (then != null) then();
             });
         }
@@ -486,20 +647,26 @@ namespace UsbDisplay
         void RestartHost()
         {
             if (state != ShareState.Running) return;
-            SetState(ShareState.Starting, "Ayarlar uygulanıyor…", Tone.Busy);
-            ClearStatus();
+            message = null;
+            ClearSession();
+            SetState(ShareState.Starting);
+            string warning = null;
             Background(() =>
             {
                 host.Stop();
+                warning = PrepareDisplay();
                 host.Start(config.HostArguments());
             }, error =>
             {
                 if (error != null)
                 {
-                    StopSharing(() => ShowStatus("Yeniden başlatılamadı: " + error.Message, Tone.Error));
+                    var text = S.Format("err.start", error.Message);
+                    StopSharing(() => Say(text, true));
                     return;
                 }
-                SetState(ShareState.Running, "Başlatılıyor…", Tone.Busy);
+                message = warning;
+                messageIsError = false;
+                SetState(ShareState.Running);
             });
         }
 
@@ -509,17 +676,11 @@ namespace UsbDisplay
             return ev.TryGetValue(key, out v) && v != null ? Convert.ToString(v, CultureInfo.InvariantCulture) : null;
         }
 
-        static string Num(Dictionary<string, object> ev, string key, string format)
+        static int Int(Dictionary<string, object> ev, string key)
         {
             object v;
-            if (!ev.TryGetValue(key, out v) || v == null) return "—";
-            try { return Convert.ToDouble(v, CultureInfo.InvariantCulture).ToString(format, CultureInfo.CurrentCulture); }
-            catch { return Convert.ToString(v); }
-        }
-
-        static string Capitalize(string s)
-        {
-            return s.Length == 0 ? s : char.ToUpper(s[0], CultureInfo.InvariantCulture) + s.Substring(1);
+            if (!ev.TryGetValue(key, out v) || v == null) return 0;
+            try { return Convert.ToInt32(v, CultureInfo.InvariantCulture); } catch { return 0; }
         }
 
         void OnHostStatus(Dictionary<string, object> ev)
@@ -528,38 +689,38 @@ namespace UsbDisplay
             switch (Str(ev, "ev"))
             {
                 case "state":
-                    switch (Str(ev, "state"))
-                    {
-                        case "starting": ShowStatus("Başlatılıyor…", Tone.Busy); break;
-                        case "waiting": ClearStatus(); ShowStatus("Tablet bekleniyor: USB kablosunu takın", Tone.Busy); break;
-                        case "tablet": ClearStatus(); ShowStatus("Tablete bağlanılıyor…", Tone.Busy); break;
-                    }
+                    var s = Str(ev, "state");
+                    if (s == hostState && !live) return;
+                    live = false;
+                    hostState = s;
+                    // A pending "reconnecting" / error stays until the link state really changes.
+                    if (s != "link") message = null;
+                    RefreshHome();
                     break;
                 case "session":
-                    tabletValue.Text = Capitalize(Str(ev, "tablet") ?? "Android tablet");
-                    modeValue.Text = Str(ev, "width") + "x" + Str(ev, "height") + " @ " + Str(ev, "fps") + " Hz";
-                    encoderValue.Text = Str(ev, "encoder") ?? "—";
-                    sessionAudio = Str(ev, "audio") == "True";
-                    ShowStatus("Bağlı: paylaşım açık", Tone.Ok);
-                    UpdateAudioText();
+                    live = true;
+                    message = null;
+                    tablet = (Str(ev, "tablet") ?? "").Trim();
+                    fps = Int(ev, "fps");
+                    gpu = Str(ev, "gpu");
+                    gpuKind = Str(ev, "gpu_kind");
+                    gpuVendor = Str(ev, "gpu_vendor");
+                    if (tablet.Length > 0 && config.LastTablet != tablet) { config.LastTablet = tablet; config.Save(); }
+                    RefreshHome();
                     break;
-                case "fps":
-                    fpsValue.Text = Num(ev, "fps", "0") + " fps · " + Num(ev, "mbps", "0.0") + " Mbit/s";
-                    break;
-                case "audio":
-                    audioDevice = Str(ev, "device");
-                    UpdateAudioText();
-                    break;
-                case "volume":
-                    muted = Str(ev, "muted") == "True";
-                    UpdateAudioText();
+                case "encoder":
+                    gpu = Str(ev, "gpu");
+                    gpuKind = Str(ev, "gpu_kind");
+                    gpuVendor = Str(ev, "gpu_vendor");
+                    RefreshHome();
                     break;
                 case "ended":
-                    ClearStatus();
-                    ShowStatus("Bağlantı kapandı; yeniden bağlanılıyor…", Tone.Busy);
+                    live = false;
+                    Say(S.Get("line.reconnecting"), false);
                     break;
                 case "error":
-                    ShowStatus("Hata: " + Str(ev, "message"), Tone.Error);
+                    live = false;
+                    Say(S.Format("err.generic", Str(ev, "message")), true);
                     break;
             }
         }
@@ -567,7 +728,8 @@ namespace UsbDisplay
         void OnHostExited(int code, string lastLine)
         {
             if (state != ShareState.Running) return;
-            StopSharing(() => ShowStatus("ud-host kapandı (kod " + code + ")" + (lastLine != null ? ": " + TrimLog(lastLine) : ""), Tone.Error));
+            var text = S.Format("err.host", code, lastLine != null ? ": " + TrimLog(lastLine) : "");
+            StopSharing(() => Say(text, true));
         }
 
         static string TrimLog(string logLine)
@@ -589,12 +751,6 @@ namespace UsbDisplay
             }
             if (e.CloseReason == CloseReason.WindowsShutDown) StopBlocking();
             base.OnFormClosing(e);
-        }
-
-        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
-        {
-            if (keyData == Keys.F1) { ShowAbout(); return true; }
-            return base.ProcessCmdKey(ref msg, keyData);
         }
     }
 }

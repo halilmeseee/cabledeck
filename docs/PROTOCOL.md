@@ -1,4 +1,4 @@
-# USB Display Suite — Kablo Protokolü (v1)
+# CableDeck — Kablo Protokolü (v1)
 
 Bu belge, Windows host (`host-windows/`) ile Android alıcı (`client-android/`) arasındaki
 haberleşme sözleşmesidir. İki taraf da **yalnızca** bu belgeye göre uygulanır; belirsizlik
@@ -14,23 +14,23 @@ olursa bu belge güncellenir, kod değil.
 
 | Özellik | Değer |
 |---|---|
-| Taşıma | Tek bir TCP bağlantısı, USB üzerinden ADB port forwarding |
-| Port | **`27183`** (her iki uçta) |
-| ADB komutu (host çalıştırır) | `adb forward tcp:27183 tcp:27183` |
-| TCP sunucusu (listen) | **Android** — `127.0.0.1:27183` üzerinde dinler |
-| TCP istemcisi (connect) | **Windows host** — `127.0.0.1:27183` adresine bağlanır |
-| Soket seçenekleri | Her iki uçta `TCP_NODELAY = 1` (Nagle kapalı) |
+| Taşıma | USB bulk, **Android Open Accessory v2 (AOA2)**: tek bir çift yönlü bayt akışı |
+| Aksesuar moduna geçiş (host) | `0xC0/51` GET_PROTOCOL (≥ 1) → `0x40/52` SEND_STRING × 6 → `0x40/53` START |
+| Aksesuar dizgileri | 0 "CableDeck", 1 "CableDeck", 2 "CableDeck USB Display & Input", 3 "1.1.0", 4 `https://github.com/halilmeseee/cabledeck`, 5 "0000000012345678" |
+| Aksesuar cihazı | `18D1:2D00` (aksesuar) / `18D1:2D01` (aksesuar + ADB, arayüz 0); Windows'ta WinUSB |
+| Host → cihaz | Bulk OUT. Paket sınırına (`wMaxPacketSize`'ın katı) denk gelen yazımdan sonra sıfır uzunluklu paket |
+| Cihaz → host | Bulk IN; Android tarafı `UsbManager.openAccessory()` dosya tanımlayıcısıyla okur / yazar (≥ 16 KiB okuma tamponu) |
+| Geliştirme | `cabledeck-host --connect <ip[:port]>`: aynı akış TCP üzerinden (`TCP_NODELAY`, port 27183) |
 
 > **Not — rol isimleri:** Bu belgede "istemci" = Android uygulaması (görüntüyü alan taraf),
-> "host" = Windows (görüntüyü üreten taraf). TCP seviyesinde ise ADB forward yönü gereği
-> Android dinler, host bağlanır.
+> "host" = Windows (görüntüyü üreten taraf). USB'de host USB host'tur, Android aksesuar cihazıdır.
 
-> **ADB forward tuzağı:** Android tarafında dinleyen soket yokken bile `adb forward`
-> bağlantıyı kabul eder ve hemen kapatır. Bu nedenle host, `connect()` başarılı olsa bile
-> bağlantıyı ancak geçerli bir `HELLO` (bkz. §4) aldığında "kurulmuş" sayar. EOF veya zaman
-> aşımında 500 ms bekleyip yeniden dener.
+> **Bağlantı kuruldu sayılması:** host, aksesuar hattını açtıktan sonra bağlantıyı ancak geçerli
+> bir `HELLO` (bkz. §4) aldığında "kurulmuş" sayar (USB'de 30 sn: Android ilk bağlantıda
+> uygulamayı açmak için onay ister). Host açıldığında zaten aksesuar modunda olan cihazı bir kez
+> yeniden START ile sıfırlar, böylece uygulama oturuma HELLO'dan başlar.
 
-Video, ses, kontrol ve girdi paketlerinin tamamı aynı TCP akışında, aşağıdaki çerçeve
+Video, ses, kontrol ve girdi paketlerinin tamamı aynı bayt akışında, aşağıdaki çerçeve
 yapısıyla çoğullanır (multiplex).
 
 ---
@@ -165,10 +165,10 @@ AUDIO, normal, `timestamp_us = 1 010 000` (`0x0F6950`), `payload_len = 160` (`0x
 ### 4.1 Sıra Diyagramı
 
 ```
- Android (istemci, TCP listen)                     Windows host (TCP connect)
+ Android (istemci, USB aksesuar)                   Windows host (USB host)
  -----------------------------                     ---------------------------
          |                                                    |
-         |  <------------- TCP connect (adb forward) -------- |
+         |  <------------- AOA2 aksesuar hattı açılır ------ |
          |                                                    |
          |  --- CONTROL {"type":"hello", ...} -------------->  |  (1) istemci ilk konuşur
          |                                                    |
@@ -191,10 +191,14 @@ AUDIO, normal, `timestamp_us = 1 010 000` (`0x0F6950`), `payload_len = 160` (`0x
 
 ### 4.2 Kurallar
 
-1. TCP bağlantısı kurulur kurulmaz **istemci** `hello` gönderir. Host bağlantıda ilk
+1. Hat açılır açılmaz (aksesuar açıldığında) **istemci** `hello` gönderir. Host bağlantıda ilk
    konuşan taraf değildir.
+   Host bağlantıda `hello` yerine başka bir paket okursa (aksesuar yeniden numaralanmadan, istemcinin
+   önceki oturumuyla yeniden açılmışsa: Android aksesuar modundayken `ACCESSORY_START`'ı yok sayar),
+   bunları atlar ve bir kez `hello_request` (§5.6) gönderir; istemci oturumu kapatıp aksesuarı yeniden
+   açar ve yeni bir `hello` gönderir.
 2. Host, `hello` için **3 saniye** bekler. Gelmezse (veya bağlantı EOF olursa) bağlantıyı
-   kapatır ve yeniden dener (bkz. §1 ADB forward tuzağı).
+   kapatır ve yeniden dener (bkz. §1).
 3. Host `hello`'yu doğrular:
    - `version` desteklenmiyorsa → `error` gönderir (`code: "unsupported_version"`) ve kapatır.
    - İstenen çözünürlük/hız desteklenmiyorsa → desteklenen en yakın değeri seçer ve
@@ -316,6 +320,15 @@ Decoder hatası veya kare kaybı sonrası istemci gönderir. Host bir sonraki ka
 kodlar (`KEYFRAME` bayraklı). Host, art arda gelen istekleri birleştirebilir
 (ör. 100 ms içinde en fazla bir IDR).
 
+### 5.6 `hello_request` — host → istemci
+
+```json
+{ "type": "hello_request" }
+```
+
+İstemci geçerli oturumu bitirir, aksesuarı yeniden açar ve handshake'i `hello` ile baştan başlatır
+(§4.2/1). Bu mesajı tanımayan eski istemciler onu yok sayar (§5).
+
 ### 5.5 `error` — iki yönlü
 
 ```json
@@ -416,7 +429,7 @@ Kalem temas halinde: `x = 0.5`, `y = 0.25`, basınç ≈ `0.5`, tilt_x = `+30°`
 ## 7. Uygulayıcı Kontrol Listesi
 
 **Host (Windows / Rust)**
-- [ ] `adb forward tcp:27183 tcp:27183`, `127.0.0.1:27183`'e connect, `TCP_NODELAY`
+- [ ] Cihazı AOA2 aksesuar moduna al (51 / 52 × 6 / 53), `18D1:2D00/2D01` bulk IN/OUT aç, paket sınırında ZLP
 - [ ] `hello` bekle (3 s), doğrula, sanal ekranı aç, `config` gönder
 - [ ] İlk VIDEO keyframe; her keyframe'de VPS+SPS+PPS
 - [ ] Video ve ses için aynı QPC tabanlı µs saati
@@ -425,7 +438,7 @@ Kalem temas halinde: `x = 0.5`, `y = 0.25`, basınç ≈ `0.5`, tilt_x = `+30°`
 - [ ] INPUT (§6) → sanal kalem / dokunmatik aygıta enjekte et; bozuk payload'ı yok say
 
 **İstemci (Android / Kotlin+NDK)**
-- [ ] `127.0.0.1:27183` üzerinde listen, `TCP_NODELAY`
+- [ ] `USB_ACCESSORY_ATTACHED` → `openAccessory()`, ilk paket olarak `hello`
 - [ ] Bağlantıda hemen `hello` gönder, `config` bekle (10 s)
 - [ ] `magic` kontrolü, `payload_len` sınır kontrolü (16 MiB / CONTROL 64 KiB)
 - [ ] Keyframe gelene kadar video paketlerini at

@@ -36,7 +36,7 @@ function Write-SourceInfo {
         return
     }
     @"
-FFmpeg shared libraries bundled with USB Display Suite
+FFmpeg shared libraries bundled with CableDeck
 ======================================================
 
 Version:  FFmpeg $Version
