@@ -11,7 +11,9 @@
 //      BuildInfo.FfmpegBuildUrl); the window links the source, the uninstall entry names it.
 //   1. Copies CableDeck.exe (control panel) + cabledeck-host + FFmpeg DLLs (+ the Android APK,
 //      for sideloading) to the chosen folder.
-//   2. Desktop + Start menu shortcuts to CableDeck.exe, "Apps & features" uninstall entry.
+//   2. Desktop + Start menu shortcuts to CableDeck.exe, a "CableDeck Teşhis" shortcut
+//      (cabledeck-host.exe diag), the install folder on the system PATH (so `cabledeck-host diag`
+//      works from any console), "Apps & features" uninstall entry.
 //   3. "Sanal Ekran Sürücüsü (MttVDD)": VDD settings folder (VDDPATH or C:\VirtualDisplayDriver,
 //      BUILTIN\Users Modify, high-resolution presets) and the signed Virtual Display Driver:
 //      pnputil /add-driver + Root\MttVDD device node through SetupAPI (what devcon does), left
@@ -251,6 +253,38 @@ namespace CableDeckSetup
             finally { Marshal.FinalReleaseComObject(shell); }
         }
 
+        const string EnvKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);
+
+        // Adds (add = true) or removes `dir` on the machine PATH, keeping the other entries and
+        // their unexpanded %VARIABLES% as they are, then tells running programs (Explorer) so
+        // new consoles see it.
+        public static void SetOnPath(string dir, bool add, Log log)
+        {
+            dir = dir.TrimEnd('\\');
+            using (var k = Registry.LocalMachine.OpenSubKey(EnvKey, true))
+            {
+                if (k == null) return;
+                var cur = k.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames) as string ?? "";
+                var parts = new List<string>();
+                bool had = false;
+                foreach (var p in cur.Split(';'))
+                {
+                    if (p.Length == 0) continue;
+                    if (string.Equals(p.TrimEnd('\\'), dir, StringComparison.OrdinalIgnoreCase)) { had = true; continue; }
+                    parts.Add(p);
+                }
+                if (add) parts.Add(dir);
+                if (add == had) return; // already as wanted
+                k.SetValue("Path", string.Join(";", parts.ToArray()), RegistryValueKind.ExpandString);
+                log.Write((add ? "Added to" : "Removed from") + " PATH: " + dir);
+            }
+            UIntPtr res;
+            SendMessageTimeoutW((IntPtr)0xFFFF, 0x001A /* WM_SETTINGCHANGE */, UIntPtr.Zero, "Environment", 0x0002 /* SMTO_ABORTIFHUNG */, 3000, out res);
+        }
+
         public static string StartMenuDir()
         {
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), Product.Name);
@@ -419,6 +453,11 @@ namespace CableDeckSetup
             log.Write("[2/5] Shortcuts and uninstall entry");
             Util.Shortcut(Path.Combine(Util.StartMenuDir(), Product.ShortcutName), gui, "", dir, Product.Description);
             Util.Shortcut(Path.Combine(Util.StartMenuDir(), "CableDeck'i Kaldır.lnk"), uninst, "/uninstall", dir, "CableDeck'i kaldır");
+            // Diagnostics: live report of the running host in a console that stays open.
+            var hostExe = Path.Combine(dir, "cabledeck-host.exe");
+            Util.Shortcut(Path.Combine(Util.StartMenuDir(), "CableDeck Teşhis.lnk"), Util.System32("cmd.exe"),
+                "/k \"\"" + hostExe + "\" diag\"", dir, "CableDeck canlı teşhis (cabledeck-host diag)");
+            try { Util.SetOnPath(dir, true, log); } catch (Exception ex) { log.Write("PATH not updated: " + ex.Message); }
             if (o.Desktop) Util.Shortcut(Util.DesktopLink(), gui, "", dir, Product.Description);
             WriteUninstallEntry(dir, uninst, gui);
             next();
@@ -599,6 +638,7 @@ namespace CableDeckSetup
             bool helperOurs = UsbDriver.GetState("UsbDkHelperCopiedByCableDeck");
             try { Directory.Delete(Util.StartMenuDir(), true); } catch { }
             try { File.Delete(Util.DesktopLink()); } catch { }
+            try { Util.SetOnPath(dir, false, log); } catch { }
             Registry.LocalMachine.DeleteSubKeyTree(Product.UninstallKey, false);
 
             if (o.RemoveDriver)

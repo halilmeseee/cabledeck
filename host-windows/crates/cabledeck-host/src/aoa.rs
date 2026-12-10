@@ -218,6 +218,18 @@ fn accessory_paths() -> Vec<Vec<u16>> {
     }
 }
 
+/// `2D00` / `2D01` from an accessory interface path.
+pub(crate) fn pid_of(path: &str) -> Option<u16> {
+    let lower = path.to_ascii_lowercase();
+    let at = lower.find("&pid_")? + 5;
+    u16::from_str_radix(lower.get(at..at + 4)?, 16).ok()
+}
+
+/// Accessory interfaces bound by cabledeck-aoa.inf, as strings (diag).
+pub(crate) fn accessory_path_strings() -> Vec<String> {
+    accessory_paths().iter().map(|p| path_str(p)).collect()
+}
+
 fn path_str(p: &[u16]) -> String {
     String::from_utf16_lossy(p.strip_suffix(&[0]).unwrap_or(p))
 }
@@ -259,6 +271,8 @@ impl Aoa {
                 None
             }
         };
+        let has_usbdk = usbdk.is_some();
+        crate::telemetry::with(|t| t.usbdk = Some(has_usbdk));
         Self { winusb, usbdk, probed: HashMap::new(), switched_at: None, warned_open: false, unbound_since: None, warned_driver: false }
     }
 
@@ -273,11 +287,22 @@ impl Aoa {
             return match UsbLink::open(&path) {
                 Ok(link) => {
                     log::info!("AOA2 aksesuarı açıldı: {}", path_str(&path));
+                    let p = path_str(&path);
+                    crate::telemetry::with(|t| {
+                        t.usb_pid = pid_of(&p);
+                        t.usb_path = Some(p);
+                        t.driver = Some("winusb");
+                        t.link = Some("aoa");
+                    });
                     self.switched_at = None;
                     self.warned_open = false;
                     Poll::Ready(Box::new(link))
                 }
                 Err(e) => {
+                    crate::telemetry::with(|t| {
+                        t.driver = Some("opening");
+                        t.usb_pid = pid_of(&path_str(&path));
+                    });
                     // Usually Windows is still starting WinUSB on the new device.
                     if !self.warned_open {
                         log::info!("aksesuar henüz açılamadı: {e:#}");
@@ -306,6 +331,7 @@ impl Aoa {
             self.unbound_since = None;
         }
         if unbound {
+            crate::telemetry::with(|t| t.driver = Some("unbound"));
             // Right after enumeration Windows has not bound WinUSB yet: only a lasting state is a
             // missing driver.
             let since = *self.unbound_since.get_or_insert_with(Instant::now);
@@ -596,7 +622,11 @@ impl Read for UsbLink {
             let start = Instant::now();
             loop {
                 self.pipe.closed_err()?;
-                let n = match self.pipe.bulk(self.pipe.ep_in, self.buf.as_mut_ptr(), READ_CHUNK, TRANSFER_SLICE_MS)? {
+                let n = match self.pipe.bulk(self.pipe.ep_in, self.buf.as_mut_ptr(), READ_CHUNK, TRANSFER_SLICE_MS).inspect_err(|e| {
+                    if !self.pipe.closed.load(Ordering::Acquire) {
+                        crate::telemetry::usb_read_error(format!("bulk IN: {e}"));
+                    }
+                })? {
                     Xfer::Done(n) | Xfer::Timeout(n) => n,
                 };
                 if n > 0 {
@@ -631,9 +661,17 @@ impl Write for UsbLink {
         }
         self.pipe.closed_err()?;
         // WinUSB only reads from the buffer of an OUT transfer.
-        match self.pipe.bulk(self.pipe.ep_out, data.as_ptr() as *mut u8, want, WRITE_STALL_MS)? {
-            Xfer::Done(n) => Ok(n),
-            Xfer::Timeout(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "cihaz USB verisini okumuyor")),
+        match self.pipe.bulk(self.pipe.ep_out, data.as_ptr() as *mut u8, want, WRITE_STALL_MS) {
+            Ok(Xfer::Done(n)) => Ok(n),
+            Ok(Xfer::Timeout(_)) => {
+                crate::telemetry::with(|t| t.usb_write_timeouts += 1);
+                crate::telemetry::usb_write_error(format!("bulk OUT: {WRITE_STALL_MS} ms zaman aşımı (cihaz okumuyor / stall)"));
+                Err(io::Error::new(io::ErrorKind::TimedOut, "cihaz USB verisini okumuyor"))
+            }
+            Err(e) => {
+                crate::telemetry::usb_write_error(format!("bulk OUT: {e}"));
+                Err(e)
+            }
         }
     }
 
@@ -664,6 +702,13 @@ impl Link for UsbLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pid_from_interface_path() {
+        assert_eq!(pid_of(r"\\?\USB#VID_18D1&PID_2D01&MI_00#7&1a2b"), Some(0x2D01));
+        assert_eq!(pid_of(r"\\?\usb#vid_18d1&pid_2d00#0123"), Some(0x2D00));
+        assert_eq!(pid_of("nothing"), None);
+    }
 
     #[test]
     fn accessory_ids_and_strings() {

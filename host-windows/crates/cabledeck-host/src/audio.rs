@@ -270,6 +270,7 @@ fn open_loopback() -> Result<Loopback> {
         let capture: IAudioCaptureClient = client.GetService()?;
         log::info!("Ses: WASAPI loopback ({name}), {src_channels} kanal → Opus 48 kHz stereo");
         crate::status::emit(crate::status::json!({"ev": "audio", "device": name}));
+        crate::telemetry::with(|t| t.audio_device = Some(name.clone()));
         let volume = match device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
             Ok(v) => {
                 if let Some(g) = endpoint_gain(&v) {
@@ -392,11 +393,19 @@ fn stream(lb: &Loopback, enc: &mut OpusEncoder, shared: &Shared, tx: &SyncSender
                     break;
                 }
                 let ts = timestamps.pop_front().unwrap_or(pending_start_us);
+                let bytes = opus.len() as u64;
                 let pkt = OutPacket { packet_type: packet_type::AUDIO, flags: 0, timestamp_us: ts, payload: opus };
                 match tx.try_send(pkt) {
-                    Ok(()) => {}
+                    Ok(()) => crate::telemetry::with(|t| {
+                        t.audio_packets += 1;
+                        t.audio_bytes += bytes;
+                        t.last_audio = Some(std::time::Instant::now());
+                    }),
                     // Audio drops are inaudible-ish; never block.
-                    Err(TrySendError::Full(p)) => shared.pool.put(p.payload),
+                    Err(TrySendError::Full(p)) => {
+                        crate::telemetry::with(|t| t.audio_drops += 1);
+                        shared.pool.put(p.payload)
+                    }
                     Err(TrySendError::Disconnected(_)) => return Ok(()),
                 }
             }

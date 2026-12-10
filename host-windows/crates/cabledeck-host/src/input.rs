@@ -5,6 +5,12 @@
 //! `InjectSyntheticPointerInput` (Windows 10 1809+). Pen pressure (0..1024) and tilt reach apps
 //! through the regular pointer / Windows Ink stack, so drawing apps see a pressure digitizer.
 //!
+//! `ptPixelLocation` is relative to the top-left corner of the *virtual screen*
+//! (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`), not a screen coordinate: with a monitor left of or
+//! above the primary the virtual screen starts at negative coordinates, and a screen coordinate
+//! would be negative and get clamped onto the wrong place. [`to_injection_space`] shifts every
+//! point; `CABLEDECK_POINTER_SPACE=screen` turns the shift off (diagnosis only).
+//!
 //! No administrator rights are needed. UIPI still blocks injection into elevated windows; such
 //! failures are logged (rate limited) and the stream keeps running.
 
@@ -37,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-use crate::display;
+use crate::{display, telemetry};
 
 /// Windows pen pressure range.
 const PEN_PRESSURE_MAX: u32 = 1024;
@@ -215,6 +221,33 @@ impl TouchTracker {
     }
 }
 
+/// Virtual screen in physical pixels (the host is per-monitor DPI aware): (left, top, width, height).
+pub fn virtual_screen() -> (i32, i32, i32, i32) {
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+/// Origin subtracted from screen coordinates before injection: the virtual screen's top-left,
+/// or (0, 0) with `CABLEDECK_POINTER_SPACE=screen`.
+fn injection_origin() -> (i32, i32) {
+    if std::env::var("CABLEDECK_POINTER_SPACE").is_ok_and(|v| v.eq_ignore_ascii_case("screen")) {
+        return (0, 0);
+    }
+    let (x, y, _, _) = virtual_screen();
+    (x, y)
+}
+
+/// Screen coordinate → `ptPixelLocation` (relative to the virtual screen's top-left).
+pub fn to_injection_space(pt: POINT, origin: (i32, i32)) -> POINT {
+    POINT { x: pt.x - origin.0, y: pt.y - origin.1 }
+}
+
 /// Maps 0..65535 onto `origin .. origin + size - 1`.
 pub fn to_pixel(v: u16, origin: i32, size: u32) -> i32 {
     origin + ((v as u64 * size.saturating_sub(1) as u64 + 32767) / 65535) as i32
@@ -231,6 +264,8 @@ impl Drop for Device {
 pub struct Injector {
     gdi: String,
     rect: Option<(i32, i32, u32, u32)>,
+    /// Virtual-screen origin, refreshed with `rect`.
+    origin: (i32, i32),
     rect_at: Option<Instant>,
     pen: Option<Device>,
     touch: Option<Device>,
@@ -254,6 +289,7 @@ impl Injector {
         Self {
             gdi,
             rect: None,
+            origin: (0, 0),
             rect_at: None,
             pen: None,
             touch: None,
@@ -273,14 +309,8 @@ impl Injector {
 
     /// Absolute mouse move (+ left button on contact changes) over the whole virtual desktop.
     fn mouse(&mut self, pt: POINT, contact: bool) {
-        let (vx, vy, vw, vh) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
-            )
-        };
+        let (vx, vy, vw, vh) = virtual_screen();
+        let (vw, vh) = (vw.max(2), vh.max(2));
         let nx = ((pt.x - vx) as i64 * 65535 / (vw - 1) as i64) as i32;
         let ny = ((pt.y - vy) as i64 * 65535 / (vh - 1) as i64) as i32;
         let mut flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
@@ -297,9 +327,17 @@ impl Injector {
         };
         self.mouse_fallback = true;
         self.stats.last_px = (pt.x, pt.y);
-        if unsafe { SendInput(&[input], size_of::<INPUT>() as i32) } != 1 {
+        let ok = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) } == 1;
+        if !ok {
             self.failures += 1;
         }
+        telemetry::with(|t| {
+            t.sendinput_frames += 1;
+            t.last_px = Some((pt.x, pt.y));
+            if !ok {
+                t.inject_failures += 1;
+            }
+        });
     }
 
     fn log_stats(&mut self) {
@@ -309,7 +347,7 @@ impl Injector {
         }
         let st = &self.stats;
         log::info!(
-            "Girdi: {} kalem, {} dokunmatik paketi; {} enjekte ({}), {} hata, {} ekran alanı yok; son ham ({}, {}) → piksel ({}, {}), alan {:?} ({})",
+            "Girdi: {} kalem, {} dokunmatik paketi; {} enjekte ({}), {} hata, {} ekran alanı yok; son ham ({}, {}) → piksel ({}, {}), alan {:?} ({}), sanal ekran başlangıcı {:?}",
             st.pen,
             st.touch,
             st.injected,
@@ -321,7 +359,8 @@ impl Injector {
             st.last_px.0,
             st.last_px.1,
             self.rect,
-            self.gdi
+            self.gdi,
+            self.origin
         );
         self.stats = Stats { since: Some(Instant::now()), ..Stats::default() };
         self.mouse_fallback = false;
@@ -333,13 +372,24 @@ impl Injector {
             Some(InputEvent::Pen(s)) => {
                 self.stats.pen += 1;
                 self.stats.last_raw = (s.x, s.y);
+                telemetry::with(|t| {
+                    t.pen_packets += 1;
+                    t.last_raw = Some((s.x, s.y));
+                    t.last_input = Some(Instant::now());
+                });
                 self.pen_sample(s);
             }
             Some(InputEvent::Touch { count, contacts }) => {
                 self.stats.touch += 1;
-                if let Some(c) = contacts[..count].first() {
-                    self.stats.last_raw = (c.x, c.y);
+                let first = contacts[..count].first().map(|c| (c.x, c.y));
+                if let Some(raw) = first {
+                    self.stats.last_raw = raw;
                 }
+                telemetry::with(|t| {
+                    t.touch_packets += 1;
+                    t.last_raw = first.or(t.last_raw);
+                    t.last_input = Some(Instant::now());
+                });
                 self.touch_frame(&contacts[..count]);
             }
             None => log::debug!("bilinmeyen/bozuk INPUT paketi ({} bayt) yok sayıldı", payload.len()),
@@ -350,7 +400,14 @@ impl Injector {
     fn rect(&mut self) -> Option<(i32, i32, u32, u32)> {
         if self.rect_at.is_none_or(|t| t.elapsed() >= RECT_REFRESH) {
             self.rect = display::desktop_rect(&self.gdi);
+            self.origin = injection_origin();
             self.rect_at = Some(Instant::now());
+            let (origin, pen_off, touch_off) = (self.origin, self.pen_disabled, self.touch_disabled);
+            telemetry::with(|t| {
+                t.virtual_origin = origin;
+                t.pen_disabled = pen_off;
+                t.touch_disabled = touch_off;
+            });
         }
         self.rect
     }
@@ -384,8 +441,17 @@ impl Injector {
         let (frames, n) = self.pen_tracker.feed(s);
         for frame in frames.iter().take(n).flatten() {
             let pt = POINT { x: to_pixel(frame.sample.x, rect.0, rect.2), y: to_pixel(frame.sample.y, rect.1, rect.3) };
-            log::debug!("Girdi kalem: ham ({}, {}) → ptPixelLocation ({}, {})", frame.sample.x, frame.sample.y, pt.x, pt.y);
-            self.infos[0] = pen_info(frame, rect);
+            log::debug!(
+                "Girdi kalem: ham ({}, {}) → ekran ({}, {}) → ptPixelLocation {:?}",
+                frame.sample.x,
+                frame.sample.y,
+                pt.x,
+                pt.y,
+                to_injection_space(pt, self.origin)
+            );
+            self.infos[0] = pen_info(frame, rect, self.origin);
+            let pressure = unsafe { self.infos[0].Anonymous.penInfo.pressure };
+            telemetry::with(|t| t.last_pressure = pressure);
             if !self.inject(dev, 1) {
                 // Only an API failure falls back: Windows hides / does not move the system cursor
                 // for synthetic pen input, so the cursor says nothing about where it landed.
@@ -410,9 +476,16 @@ impl Injector {
         }
         let c = self.touch_frames[0].contact;
         let pt = POINT { x: to_pixel(c.x, rect.0, rect.2), y: to_pixel(c.y, rect.1, rect.3) };
-        log::debug!("Girdi dokunmatik: ham ({}, {}) → ptPixelLocation ({}, {}), {n} temas", c.x, c.y, pt.x, pt.y);
+        log::debug!(
+            "Girdi dokunmatik: ham ({}, {}) → ekran ({}, {}) → ptPixelLocation {:?}, {n} temas",
+            c.x,
+            c.y,
+            pt.x,
+            pt.y,
+            to_injection_space(pt, self.origin)
+        );
         for i in 0..n {
-            self.infos[i] = touch_info(&self.touch_frames[i], rect);
+            self.infos[i] = touch_info(&self.touch_frames[i], rect, self.origin);
         }
         if !self.inject(dev, n) {
             // API failure only: the first contact drives the mouse (extra fingers have no mouse
@@ -429,9 +502,20 @@ impl Injector {
                 _ => self.infos[0].Anonymous.touchInfo.pointerInfo.ptPixelLocation,
             }
         };
-        self.stats.last_px = (pt.x, pt.y);
+        // Back to screen coordinates for the log / diag (pt is virtual-screen relative).
+        let screen = (pt.x + self.origin.0, pt.y + self.origin.1);
+        self.stats.last_px = screen;
         self.stats.injected += 1;
         let result = unsafe { InjectSyntheticPointerInput(dev, &self.infos[..n]) };
+        let failed = result.is_err();
+        telemetry::with(|t| {
+            t.injected += 1;
+            t.last_px = Some(screen);
+            t.last_inject_pt = Some((pt.x, pt.y));
+            if failed {
+                t.inject_failures += 1;
+            }
+        });
         if let Err(e) = result {
             self.failures += 1;
             if self.last_failure_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
@@ -493,9 +577,9 @@ fn pointer_info(kind: windows::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYP
     POINTER_INFO { pointerType: kind, pointerId: id, pointerFlags: POINTER_FLAGS(flags), ptPixelLocation: pt, ..Default::default() }
 }
 
-fn pen_info(frame: &PenFrame, (left, top, w, h): (i32, i32, u32, u32)) -> POINTER_TYPE_INFO {
+fn pen_info(frame: &PenFrame, (left, top, w, h): (i32, i32, u32, u32), origin: (i32, i32)) -> POINTER_TYPE_INFO {
     let s = frame.sample;
-    let pt = POINT { x: to_pixel(s.x, left, w), y: to_pixel(s.y, top, h) };
+    let pt = to_injection_space(POINT { x: to_pixel(s.x, left, w), y: to_pixel(s.y, top, h) }, origin);
     let in_contact = frame.pointer_flags & POINTER_FLAG_INCONTACT.0 != 0;
     let pressure = if in_contact { (s.pressure as u32 * PEN_PRESSURE_MAX).div_ceil(65535).max(1) } else { 0 };
     POINTER_TYPE_INFO {
@@ -514,9 +598,9 @@ fn pen_info(frame: &PenFrame, (left, top, w, h): (i32, i32, u32, u32)) -> POINTE
     }
 }
 
-fn touch_info(frame: &TouchFrame, (left, top, w, h): (i32, i32, u32, u32)) -> POINTER_TYPE_INFO {
+fn touch_info(frame: &TouchFrame, (left, top, w, h): (i32, i32, u32, u32), origin: (i32, i32)) -> POINTER_TYPE_INFO {
     let c = frame.contact;
-    let pt = POINT { x: to_pixel(c.x, left, w), y: to_pixel(c.y, top, h) };
+    let pt = to_injection_space(POINT { x: to_pixel(c.x, left, w), y: to_pixel(c.y, top, h) }, origin);
     let area = RECT { left: pt.x - CONTACT_HALF, top: pt.y - CONTACT_HALF, right: pt.x + CONTACT_HALF, bottom: pt.y + CONTACT_HALF };
     POINTER_TYPE_INFO {
         r#type: PT_TOUCH,
@@ -617,11 +701,55 @@ mod tests {
     #[test]
     fn pen_info_scales_pressure_and_tilt() {
         let frame = PenFrame { pointer_flags: PEN_DRAG, pen_flags: 0, sample: pen(PEN_CONTACT) };
-        let info = pen_info(&frame, (0, 0, 100, 100));
+        let info = pen_info(&frame, (0, 0, 100, 100), (0, 0));
         let p = unsafe { info.Anonymous.penInfo };
         assert_eq!(p.pressure, (30000u32 * 1024).div_ceil(65535));
         assert_eq!((p.tiltX, p.tiltY), (15, -5));
         let hover = PenFrame { pointer_flags: PEN_HOVER, ..frame };
-        assert_eq!(unsafe { pen_info(&hover, (0, 0, 100, 100)).Anonymous.penInfo }.pressure, 0);
+        assert_eq!(unsafe { pen_info(&hover, (0, 0, 100, 100), (0, 0)).Anonymous.penInfo }.pressure, 0);
+    }
+
+    /// Monitor left of the primary: rcMonitor (-2800, 0, 0, 1752), virtual screen origin
+    /// (-2800, 0). The injected point must be non-negative and land on that monitor.
+    #[test]
+    fn monitor_left_of_primary_maps_into_virtual_screen_space() {
+        let rect = (-2800, 0, 2800, 1752);
+        let origin = (-2800, 0);
+        let frame = PenFrame { pointer_flags: PEN_DRAG, pen_flags: 0, sample: PenSample { x: 0, y: 0, ..pen(PEN_CONTACT) } };
+        let p = unsafe { pen_info(&frame, rect, origin).Anonymous.penInfo }.pointerInfo.ptPixelLocation;
+        assert_eq!((p.x, p.y), (0, 0), "left edge of the left monitor = virtual screen x 0");
+        let right = PenFrame { sample: PenSample { x: 65535, y: 65535, ..frame.sample }, ..frame };
+        let p = unsafe { pen_info(&right, rect, origin).Anonymous.penInfo }.pointerInfo.ptPixelLocation;
+        assert_eq!((p.x, p.y), (2799, 1751));
+        // Raw (20878, 62879) from the field log: screen (-1908, 1680) -> virtual (892, 1680).
+        let t = TouchFrame {
+            slot: 0,
+            pointer_flags: TOUCH_DOWN,
+            contact: TouchContact { id: 1, state: TOUCH_CONTACT, x: 20878, y: 62879, pressure: 1 },
+        };
+        let info = unsafe { touch_info(&t, rect, origin).Anonymous.touchInfo };
+        let p = info.pointerInfo.ptPixelLocation;
+        assert_eq!((p.x + origin.0, p.y + origin.1), (-1908, 1680));
+        assert!(p.x >= 0 && p.y >= 0);
+        assert_eq!(info.rcContact.left, p.x - CONTACT_HALF, "contact area in the same space");
+    }
+
+    /// Monitor above the primary: negative top.
+    #[test]
+    fn monitor_above_primary_maps_into_virtual_screen_space() {
+        let rect = (0, -1752, 2800, 1752);
+        let frame = PenFrame { pointer_flags: PEN_DRAG, pen_flags: 0, sample: PenSample { x: 32768, y: 0, ..pen(PEN_CONTACT) } };
+        let p = unsafe { pen_info(&frame, rect, (0, -1752)).Anonymous.penInfo }.pointerInfo.ptPixelLocation;
+        assert_eq!((p.x, p.y), (1400, 0));
+    }
+
+    /// Monitor right of / below the primary: origin (0, 0), points unchanged; with a monitor
+    /// on the left, primary points shift right by its width.
+    #[test]
+    fn origin_shift() {
+        let p = to_injection_space(POINT { x: 2500, y: 300 }, (0, 0));
+        assert_eq!((p.x, p.y), (2500, 300));
+        let p = to_injection_space(POINT { x: 10, y: 20 }, (-2800, 0));
+        assert_eq!((p.x, p.y), (2810, 20));
     }
 }

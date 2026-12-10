@@ -21,6 +21,8 @@ mod pacer;
 mod selftest;
 mod session;
 mod status;
+mod telemetry;
+mod diag;
 mod transport;
 mod vdd;
 mod video;
@@ -89,8 +91,8 @@ cabledeck-host: CableDeck Windows host
 
 KULLANIM: cabledeck-host [seçenekler]
 
-Bağlantı: USB Tethering. Cihazın USB ağ bağdaştırıcısı (RNDIS / NCM) bulunur, ağ geçidinin
-27183 portuna TCP_NODELAY ile doğrudan bağlanılır.
+Bağlantı: USB (AOA2). Takılı Android cihaz aksesuar moduna alınır (18D1:2D00 / 2D01) ve
+WinUSB bulk uçlarından doğrudan akış yapılır.
 
   --encoder auto|qsv|nvenc|amf|x264
                              Kodlayıcı (varsayılan: auto, ya da CABLEDECK_ENCODER ortam değişkeni)
@@ -115,6 +117,12 @@ Bağlantı: USB Tethering. Cihazın USB ağ bağdaştırıcısı (RNDIS / NCM) b
   -v, --verbose              Ayrıntılı log
   --self-test                Sürücü/tablet olmadan yakalama, kodlama ve ses hattını dene
   --vdd-preset <GxY@Hz,...>  Modları vdd_settings.xml'e ekle ve çık (kurucu kullanır)
+
+ALT KOMUT:
+  diag [--json]              Çalışan host'tan (\\\\.\\pipe\\cabledeck-diag) canlı teşhis özeti ve
+                             otomatik sorun tespiti; host kapalıysa
+                             %LOCALAPPDATA%\\CableDeck\\cabledeck-host.log okunur.
+                             --json: makine okunur JSON
 ";
 
 fn parse_args() -> Result<Options> {
@@ -220,6 +228,12 @@ fn parse_addr(v: &str) -> Result<SocketAddr> {
 }
 
 fn main() {
+    // `cabledeck-host diag [--json]`: one-shot report from the running host (named pipe) or
+    // the log, then exit. Handled before the streaming options are parsed.
+    let mut raw = std::env::args().skip(1);
+    if raw.next().as_deref() == Some("diag") {
+        std::process::exit(diag::main(raw.collect()));
+    }
     let opts = match parse_args() {
         Ok(o) => o,
         Err(e) => {
@@ -248,6 +262,7 @@ fn main() {
         }
         return;
     }
+    telemetry::serve();
     if let Err(e) = run(opts) {
         audio_route::restore_pending();
         log::error!("{e:#}");
@@ -265,6 +280,7 @@ impl StateReporter {
         }
         self.0 = Some(state);
         log::info!("Durum: {state}");
+        telemetry::with(|t| t.state = state);
         let link = (state == "link").then_some("aoa");
         status::emit(status::json!({"ev": "state", "state": state, "link": link}));
     }

@@ -384,6 +384,7 @@ fn reader_loop(stream: &mut Box<dyn Link>, tx: &SyncSender<OutPacket>, shared: &
         }
         match ControlMessage::from_payload(&payload) {
             Ok(ControlMessage::Ping(p)) => {
+                crate::telemetry::ping(p.client_time_us);
                 let pong = ControlMessage::Pong(Pong { seq: p.seq, client_time_us: p.client_time_us, host_time_us: clock::now_us() });
                 if tx.send(OutPacket::control(&pong)).is_err() {
                     return Ok(());
@@ -462,6 +463,13 @@ pub fn run(
         }
     }
     let mode = choose_mode(&hello, opts);
+    match opts.resolution {
+        Some((w, h)) => log::info!(
+            "Mod: seçilen çözünürlük {w}x{h} → {}x{}@{} (tabletin kendi ekranı {}x{} yalnız bilgi)",
+            mode.width, mode.height, mode.fps, hello.display.width, hello.display.height
+        ),
+        None => log::info!("Mod: tabletin çözünürlüğü {}x{}@{}", mode.width, mode.height, mode.fps),
+    }
     let want_audio = opts.audio && hello.audio.codecs.iter().any(|c| c.eq_ignore_ascii_case("opus"));
 
     // 1) Monitor to stream: VDD, legacy IDD (reused if it survived a short disconnect), secondary or mirror.
@@ -580,11 +588,26 @@ pub fn run(
         "audio": audio_cfg.is_some(),
         "link": stream.kind(),
     }));
+    crate::telemetry::session_started();
+    crate::telemetry::with(|t| {
+        t.tablet = device_name(hello.device.as_ref());
+        t.width = video_info.width;
+        t.height = video_info.height;
+        t.fps_target = mode.fps;
+        t.requested = Some((mode.width, mode.height, mode.fps));
+        t.bitrate_kbps = mode.bitrate_kbps;
+        t.encoder = Some(video_info.backend.ffmpeg_name());
+        t.gpu = format!("{} • {}", gpu.name, gpu.kind);
+        t.gdi = Some(gdi.clone());
+        t.audio_enabled = audio_cfg.is_some();
+        t.link = Some(stream.kind());
+    });
     let _ = vstart_tx.send(());
     let _ = astart_tx.send(());
 
     // 4) Read control messages until the connection drops.
     let result = reader_loop(&mut stream, &tx, &shared, &gdi, opts);
+    crate::telemetry::session_ended();
     drop(tx);
     teardown(&shared, [Some(video_thread), audio_thread, Some(writer_thread)].into_iter().flatten().collect());
     // The virtual monitor stays attached (MonitorSlot); the caller starts its grace period.

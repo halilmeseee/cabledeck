@@ -9,7 +9,9 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.Net.NetworkInformation;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -55,6 +57,13 @@ namespace CableDeck
 
         ShareState state = ShareState.Idle;
         bool closeWhenStopped;
+        // Set by tray > Exit (and logoff / shutdown): the window really closes instead of hiding.
+        bool exitRequested;
+        bool hiddenTipShown;
+        // A second CableDeck.exe posts this to bring the (possibly hidden) window back.
+        public static readonly int ShowMessage = RegisterWindowMessage("CableDeck.ShowControlPanel");
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int RegisterWindowMessage(string name);
         bool loading = true;
         // From the host (`@cd` events).
         string hostState;             // starting | waiting | link
@@ -87,10 +96,10 @@ namespace CableDeck
             var trayShow = trayMenu.Items.Add("");
             var trayExit = trayMenu.Items.Add("");
             trayShow.Click += (s, e) => ShowFromTray();
-            trayExit.Click += (s, e) => Close();
+            trayExit.Click += (s, e) => ExitApp();
             texts.Add(() => { trayShow.Text = S.Get("tray.show"); trayExit.Text = S.Get("tray.exit"); });
             tray.ContextMenuStrip = trayMenu;
-            tray.DoubleClick += (s, e) => ShowFromTray();
+            tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowFromTray(); };
 
             deviceName = Theme.Label("", Theme.Semibold(15f), Theme.Text);
             statusText = Theme.Label("", Theme.Font(9.25f, FontStyle.Regular), Theme.Muted);
@@ -116,7 +125,7 @@ namespace CableDeck
             homeTab.Click += (s, e) => ShowPage(true);
             settingsTab.Click += (s, e) => ShowPage(false);
             share.Click += (s, e) => ToggleSharing();
-            resolution.SelectedIndexChanged += (s, e) => SettingsChanged(true);
+            resolution.SelectedIndexChanged += (s, e) => ResolutionPicked();
             audio.CheckedChanged += (s, e) => SettingsChanged(true);
             pen.CheckedChanged += (s, e) => SettingsChanged(true);
             touch.CheckedChanged += (s, e) => SettingsChanged(true);
@@ -278,9 +287,9 @@ namespace CableDeck
 
             // 1) Stream
             var stream = NewCard("card.stream");
-            for (int i = 0; i < Config.Resolutions.Length; i++) resolution.Items.Add(Config.ResolutionLabel(Config.Resolutions[i]));
-            resolution.SelectedIndex = Math.Max(0, Array.IndexOf(Config.Resolutions, config.Resolution));
-            resolution.Width = 150;
+            FillResolutions();
+            texts.Add(FillResolutions);
+            resolution.Width = 210;
             AddRow(stream, "res.title", "res.desc", resolution);
             audio.Checked = config.Audio;
             AddRow(stream, "audio.title", "audio.desc", audio);
@@ -312,7 +321,7 @@ namespace CableDeck
             Bind(github, "link.github");
             Bind(issue, "link.issue");
             github.Click += (s, e) => Theme.Open(RepoUrl);
-            issue.Click += (s, e) => Theme.Open(IssuesUrl);
+            issue.Click += (s, e) => ReportIssue(issue);
             links.Controls.Add(github, 0, 0);
             links.Controls.Add(issue, 1, 0);
             int row = app.RowCount;
@@ -337,6 +346,91 @@ namespace CableDeck
             for (int i = 0; i < 3; i++) stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             page.Controls.Add(stack);
             return page;
+        }
+
+        // "Sorun Bildir": diag + log tail -> masked report -> clipboard + desktop file, then the
+        // GitHub new-issue page with a short summary (the full report is pasted with Ctrl+V).
+        bool reporting;
+        void ReportIssue(Control button)
+        {
+            if (reporting) return;
+            reporting = true;
+            button.Enabled = false;
+            string report = null, url = null;
+            Background(() =>
+            {
+                var diag = IssueReport.RunDiag(HostProcess.ExePath(), 15000);
+                var log = IssueReport.Tail(HostProcess.LogPath, IssueReport.LogLines);
+                var os = WindowsVersion();
+                var profile = Path.GetFileName(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) ?? "");
+                var serials = UsbSerials();
+                Func<string, string> mask = t => IssueReport.Mask(t, Environment.UserName, Environment.MachineName, new[] { profile }, serials);
+                report = mask(IssueReport.Build(BuildInfo.Version, os, diag, log, HostProcess.LogPath));
+                var summary = IssueReport.Summary(mask(diag));
+                url = IssueReport.IssueUrl(mask(IssueReport.Title(BuildInfo.Version, summary)), BuildInfo.Version, mask(os), summary);
+            }, error =>
+            {
+                reporting = false;
+                button.Enabled = true;
+                if (error != null)
+                {
+                    MessageBox.Show(this, S.Format("report.failed", error.Message), "CableDeck", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                bool copied = false;
+                for (int i = 0; i < 5 && !copied; i++)
+                {
+                    // The clipboard can be briefly held by another program.
+                    try { Clipboard.SetText(report); copied = true; }
+                    catch (System.Runtime.InteropServices.ExternalException) { System.Threading.Thread.Sleep(100); }
+                }
+                string saved = null;
+                try
+                {
+                    saved = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "CableDeck-Rapor.txt");
+                    File.WriteAllText(saved, report, new UTF8Encoding(true));
+                }
+                catch { saved = null; }
+                Theme.Open(url);
+                var text = copied ? S.Get("report.done") : S.Get("report.noClipboard");
+                if (saved != null) text += "\n\n" + S.Format("report.saved", saved);
+                MessageBox.Show(this, text, S.Get("link.issue"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+            });
+        }
+
+        static string WindowsVersion()
+        {
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    if (k == null) return Environment.OSVersion.VersionString;
+                    var build = Convert.ToString(k.GetValue("CurrentBuild"));
+                    var name = Convert.ToString(k.GetValue("ProductName"));
+                    int b;
+                    // Windows 11 still reports "Windows 10" in ProductName.
+                    if (int.TryParse(build, out b) && b >= 22000) name = name.Replace("Windows 10", "Windows 11");
+                    return (name + " " + k.GetValue("DisplayVersion") + " (build " + build + "." + k.GetValue("UBR") + ")").Trim();
+                }
+            }
+            catch { return Environment.OSVersion.VersionString; }
+        }
+
+        // Serial numbers of USB devices Windows has seen (Enum\USB\VID_x&PID_y\<serial>).
+        static List<string> UsbSerials()
+        {
+            var ids = new List<string>();
+            try
+            {
+                using (var usb = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB"))
+                    if (usb != null)
+                        foreach (var dev in usb.GetSubKeyNames())
+                            using (var k = usb.OpenSubKey(dev))
+                                if (k != null)
+                                    foreach (var inst in k.GetSubKeyNames()) ids.Add(@"USB\" + dev + @"\" + inst);
+            }
+            catch { }
+            return IssueReport.SerialsFromInstanceIds(ids);
         }
 
         Card NewCard(string titleKey)
@@ -452,9 +546,18 @@ namespace CableDeck
 
         void ShowFromTray()
         {
-            Show();
+            if (!Visible) Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            BringToFront();
             Activate();
+        }
+
+        // Tray > Exit: stop sharing (the host puts the default speaker back on its way out), turn
+        // the virtual monitor off, then close for real.
+        void ExitApp()
+        {
+            exitRequested = true;
+            Close();
         }
 
         string StateText()
@@ -500,6 +603,11 @@ namespace CableDeck
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == ShowMessage && ShowMessage != 0)
+            {
+                ShowFromTray();
+                return;
+            }
             base.WndProc(ref m);
             if (m.Msg == WM_DEVICECHANGE && !loading)
             {
@@ -538,9 +646,60 @@ namespace CableDeck
             t.Start();
         }
 
+        // Items: the presets, the current custom size (if any), "Custom...". Selection follows config.
+        bool fillingResolutions;
+        void FillResolutions()
+        {
+            fillingResolutions = true;
+            try
+            {
+                resolution.Items.Clear();
+                foreach (var r in Config.Resolutions) resolution.Items.Add(Config.ResolutionLabel(r));
+                int w, h;
+                Config.TryParseResolution(config.Resolution, out w, out h);
+                if (config.IsCustom) resolution.Items.Add(S.Format("res.customItem", w, h, config.Fps));
+                resolution.Items.Add(S.Get("res.custom"));
+                resolution.SelectedIndex = config.IsCustom ? Config.Resolutions.Length
+                    : Math.Max(0, Array.IndexOf(Config.Resolutions, config.Resolution));
+            }
+            finally { fillingResolutions = false; }
+        }
+
+        void ResolutionPicked()
+        {
+            if (fillingResolutions || loading) return;
+            if (resolution.SelectedIndex != resolution.Items.Count - 1)
+            {
+                SettingsChanged(true);
+                return;
+            }
+            // "Custom...": ask, keep the previous choice on cancel.
+            int w, h;
+            Config.TryParseResolution(config.Resolution, out w, out h);
+            bool changed = false;
+            using (var dlg = new CustomResolutionDialog(w, h, config.Fps))
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    var res = dlg.ResultWidth + "x" + dlg.ResultHeight;
+                    changed = res != config.Resolution || dlg.ResultFps != config.Fps;
+                    config.Resolution = res;
+                    config.Fps = dlg.ResultFps;
+                }
+            }
+            FillResolutions();
+            if (changed) SettingsChanged(true);
+        }
+
         void ReadSettings()
         {
-            config.Resolution = Config.Resolutions[Math.Max(0, resolution.SelectedIndex)];
+            // Presets carry 120 Hz; the custom entry keeps config.Resolution / config.Fps as set.
+            int i = resolution.SelectedIndex;
+            if (i >= 0 && i < Config.Resolutions.Length)
+            {
+                config.Resolution = Config.Resolutions[i];
+                config.Fps = Config.RefreshHz;
+            }
             config.Audio = audio.Checked;
             config.Pen = pen.Checked;
             config.Touch = touch.Checked;
@@ -741,6 +900,19 @@ namespace CableDeck
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            // The X button only hides the window: sharing and the host keep running, the tray
+            // icon brings it back. Exit (tray menu), logoff and shutdown really close.
+            if (!exitRequested && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                if (!hiddenTipShown)
+                {
+                    hiddenTipShown = true;
+                    try { tray.ShowBalloonTip(4000, "CableDeck", S.Get("tray.hidden"), ToolTipIcon.Info); } catch { }
+                }
+                return;
+            }
             if (state != ShareState.Idle && e.CloseReason != CloseReason.WindowsShutDown)
             {
                 e.Cancel = true;
@@ -750,6 +922,9 @@ namespace CableDeck
                 return;
             }
             if (e.CloseReason == CloseReason.WindowsShutDown) StopBlocking();
+            // Belt and braces: a host that died mid-session may have left the default output on
+            // the virtual line (no-op when nothing is pending).
+            else try { HostProcess.RestoreAudio(); } catch { }
             base.OnFormClosing(e);
         }
     }

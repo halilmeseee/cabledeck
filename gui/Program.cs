@@ -49,6 +49,8 @@ namespace CableDeck
         static extern bool SetForegroundWindow(IntPtr hwnd);
         [DllImport("user32.dll")]
         static extern bool ShowWindow(IntPtr hwnd, int cmd);
+        [DllImport("user32.dll")]
+        static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
 
         [STAThread]
         static void Main()
@@ -58,7 +60,9 @@ namespace CableDeck
             {
                 if (!first)
                 {
-                    // Already open: bring that window to the front.
+                    // Already open: bring that window to the front. A window hidden to the tray has
+                    // no MainWindowHandle, so it is also asked by broadcast message.
+                    PostMessage((IntPtr)0xFFFF /* HWND_BROADCAST */, MainForm.ShowMessage, IntPtr.Zero, IntPtr.Zero);
                     foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Application.ExecutablePath)))
                     {
                         if (p.Id == Process.GetCurrentProcess().Id || p.MainWindowHandle == IntPtr.Zero) continue;

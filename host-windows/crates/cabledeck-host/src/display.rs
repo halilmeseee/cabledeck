@@ -17,7 +17,7 @@ use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, DISPLAY_DEVICEW, DISPLAY_DEVICE_PRIMARY_DEVICE,
     DISPLAY_DEVICE_STATE_FLAGS, CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
+    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
 };
 
 use crate::gpu::wide_to_string;
@@ -211,7 +211,24 @@ pub fn apply_mode(v: &VirtualDisplay, width: u32, height: u32, fps: u32) {
     }
 }
 
-fn current_mode(gdi_name: &str) -> Option<(u32, u32, u32)> {
+/// Whether the monitor's driver currently offers `width x height @ hz` (EnumDisplaySettingsW).
+pub fn mode_available(gdi_name: &str, width: u32, height: u32, hz: u32) -> bool {
+    let name: Vec<u16> = gdi_name.encode_utf16().chain(Some(0)).collect();
+    let mut i = 0;
+    loop {
+        let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if !unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_DISPLAY_SETTINGS_MODE(i), &mut dm) }.as_bool() {
+            return false;
+        }
+        if (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency) == (width, height, hz) {
+            return true;
+        }
+        i += 1;
+    }
+}
+
+/// Current (width, height, refresh) of the source.
+pub fn current_mode(gdi_name: &str) -> Option<(u32, u32, u32)> {
     let name: Vec<u16> = gdi_name.encode_utf16().chain(Some(0)).collect();
     let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
     unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }

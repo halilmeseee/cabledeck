@@ -169,16 +169,23 @@ fn stream(
 
         if gui_stats.0.elapsed().as_secs() >= 1 {
             let secs = gui_stats.0.elapsed().as_secs_f64();
-            crate::status::emit(crate::status::json!({
-                "ev": "fps",
-                "fps": (gui_stats.1 as f64 / secs).round(),
-                "mbps": (gui_stats.2 as f64 * 8.0 / secs / 1e5).round() / 10.0,
-            }));
+            let (fps, mbps) = ((gui_stats.1 as f64 / secs).round(), (gui_stats.2 as f64 * 8.0 / secs / 1e5).round() / 10.0);
+            crate::status::emit(crate::status::json!({"ev": "fps", "fps": fps, "mbps": mbps}));
+            crate::telemetry::with(|t| {
+                t.fps_now = fps;
+                t.mbps_now = mbps;
+                t.encoder = Some(enc.backend().ffmpeg_name());
+            });
             gui_stats = (std::time::Instant::now(), 0, 0);
         }
         if stats.0.elapsed().as_secs() >= 5 {
             let secs = stats.0.elapsed().as_secs_f64();
-            log::info!("Video: {:.0} fps, {:.1} Mbit/s", stats.1 as f64 / secs, stats.2 as f64 * 8.0 / secs / 1e6);
+            let (fps, mbps) = (stats.1 as f64 / secs, stats.2 as f64 * 8.0 / secs / 1e6);
+            log::info!("Video: {fps:.0} fps, {mbps:.1} Mbit/s");
+            crate::telemetry::with(|t| {
+                t.fps_avg5 = Some((fps * 10.0).round() / 10.0);
+                t.mbps_avg5 = Some((mbps * 10.0).round() / 10.0);
+            });
             stats = (std::time::Instant::now(), 0, 0);
         }
         pacer.wait();
@@ -286,6 +293,10 @@ fn stream(
             stats.2 += data.len();
             gui_stats.1 += 1;
             gui_stats.2 += data.len();
+            crate::telemetry::with(|t| {
+                t.frames += 1;
+                t.last_frame = Some(std::time::Instant::now());
+            });
             let packet = OutPacket {
                 packet_type: packet_type::VIDEO,
                 flags: if key { flags::KEYFRAME } else { 0 },

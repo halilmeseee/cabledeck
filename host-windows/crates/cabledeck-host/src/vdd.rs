@@ -298,7 +298,44 @@ pub fn prepare(mode: &Mode) -> Result<Option<String>> {
     let Some(v) = display::wait_for_display(display::find_vdd_display, Duration::from_secs(8), "VDD ekranı")? else {
         return Ok(None);
     };
-    display::apply_mode(&v, mode.width, mode.height, mode.fps);
+    let (w, h, hz) = (mode.width, mode.height, mode.fps);
+    let mut v = v;
+    // The XML may list the mode while the running driver has not loaded it yet (edited without a
+    // reload, a failed reload, a driver started before the edit): ChangeDisplaySettingsExW would
+    // then fail with DISP_CHANGE_BADMODE and the stream would silently stay at the old size.
+    if !v.cloned && !display::mode_available(&v.gdi_name, w, h, hz) {
+        log::info!("VDD: {w}x{h}@{hz} {} mod listesinde yok; sürücü modları yeniden yükleniyor", v.gdi_name);
+        match reload() {
+            Ok(()) => {
+                std::thread::sleep(Duration::from_millis(1000));
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    if let Some(n) = display::find_vdd_display()? {
+                        let ready = display::mode_available(&n.gdi_name, w, h, hz);
+                        v = n;
+                        if ready {
+                            break;
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        log::warn!("VDD: yeniden yüklemeden sonra da {w}x{h}@{hz} sunulmuyor ({})", settings_path().display());
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+            Err(e) => log::warn!("VDD yeniden yüklenemedi: {e:#}"),
+        }
+    }
+    display::apply_mode(&v, w, h, hz);
+    match display::current_mode(&v.gdi_name) {
+        Some(m) if m == (w, h, hz) => log::info!("VDD modu: {} = {w}x{h}@{hz}", v.gdi_name),
+        Some(m) if v.cloned => log::warn!(
+            "VDD {} birincil ekranı yansıtıyor (Çoğalt); mod {}x{}@{} kalıyor, {w}x{h}@{hz} için Win+P > Genişlet",
+            v.gdi_name, m.0, m.1, m.2
+        ),
+        other => log::warn!("VDD modu {w}x{h}@{hz} uygulanamadı; etkin mod {other:?} ({})", v.gdi_name),
+    }
     Ok(Some(v.gdi_name))
 }
 
