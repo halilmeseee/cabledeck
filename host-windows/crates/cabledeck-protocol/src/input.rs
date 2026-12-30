@@ -10,11 +10,25 @@
 //! 8   i16 tilt_x    0.01°, -9000..9000     2 u16 x
 //! 10  i16 tilt_y    0.01°, -9000..9000     4 u16 y
 //! 12  u32 reserved (0)                     6 u16 pressure
+//!
+//! MOUSE (10 bytes)                       KEY (4 bytes)
+//! 0   u8  kind = 3                       0   u8  kind = 4
+//! 1   u8  buttons held (MOUSE_*)         1   u8  1 = pressed, 0 = released
+//! 2   u16 x         0..65535 = 0.0..1.0  2   u16 Linux evdev key code (KEY_*)
+//! 4   u16 y
+//! 6   i16 wheel_v   120 = one notch up
+//! 8   i16 wheel_h   120 = one notch right
 //! ```
+//!
+//! MOUSE and KEY are only sent to a host that lists them in `config.input`.
 
 pub const KIND_PEN: u8 = 1;
 pub const KIND_TOUCH: u8 = 2;
+pub const KIND_MOUSE: u8 = 3;
+pub const KIND_KEY: u8 = 4;
 pub const PEN_LEN: usize = 16;
+pub const MOUSE_LEN: usize = 10;
+pub const KEY_LEN: usize = 4;
 pub const TOUCH_CONTACT_LEN: usize = 8;
 /// Most simultaneous touch contacts per packet (and per synthetic touch device).
 pub const MAX_CONTACTS: usize = 10;
@@ -32,6 +46,24 @@ pub const PEN_ERASER: u8 = 0x08;
 pub const TOUCH_CONTACT: u8 = 0x01;
 /// Gesture cancelled (e.g. palm rejection); treat as lifted without a click.
 pub const TOUCH_CANCELED: u8 = 0x02;
+
+pub const MOUSE_LEFT: u8 = 0x01;
+pub const MOUSE_RIGHT: u8 = 0x02;
+pub const MOUSE_MIDDLE: u8 = 0x04;
+pub const MOUSE_BACK: u8 = 0x08;
+pub const MOUSE_FORWARD: u8 = 0x10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MouseSample {
+    /// Buttons held after this event (`MOUSE_*`).
+    pub buttons: u8,
+    pub x: u16,
+    pub y: u16,
+    /// 1/120 notch, positive = up / away from the user.
+    pub wheel_v: i16,
+    /// 1/120 notch, positive = right.
+    pub wheel_h: i16,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PenSample {
@@ -59,6 +91,9 @@ pub struct TouchContact {
 pub enum InputEvent {
     Pen(PenSample),
     Touch { count: usize, contacts: [TouchContact; MAX_CONTACTS] },
+    Mouse(MouseSample),
+    /// Linux evdev key code, as Android's `KeyEvent.getScanCode()` reports it.
+    Key { code: u16, pressed: bool },
 }
 
 impl InputEvent {
@@ -93,6 +128,14 @@ impl InputEvent {
                 }
                 Some(InputEvent::Touch { count: n, contacts })
             }
+            KIND_MOUSE if p.len() >= MOUSE_LEN => Some(InputEvent::Mouse(MouseSample {
+                buttons: p[1],
+                x: be16(2),
+                y: be16(4),
+                wheel_v: be16(6) as i16,
+                wheel_h: be16(8) as i16,
+            })),
+            KIND_KEY if p.len() >= KEY_LEN => Some(InputEvent::Key { code: be16(2), pressed: p[1] != 0 }),
             _ => None,
         }
     }
@@ -115,6 +158,16 @@ impl InputEvent {
                         out.extend_from_slice(&v.to_be_bytes());
                     }
                 }
+            }
+            InputEvent::Mouse(m) => {
+                out.extend_from_slice(&[KIND_MOUSE, m.buttons]);
+                for v in [m.x, m.y, m.wheel_v as u16, m.wheel_h as u16] {
+                    out.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            InputEvent::Key { code, pressed } => {
+                out.extend_from_slice(&[KIND_KEY, *pressed as u8]);
+                out.extend_from_slice(&code.to_be_bytes());
             }
         }
     }
@@ -162,5 +215,21 @@ mod tests {
         assert_eq!(InputEvent::decode(&[0x7F, 0]), None, "unknown kind");
         assert_eq!(InputEvent::decode(&[]), None);
         assert_eq!(InputEvent::decode(&[KIND_TOUCH, 0]), Some(InputEvent::touch(&[])));
+    }
+
+    #[test]
+    fn mouse_and_key_roundtrip() {
+        let m = InputEvent::Mouse(MouseSample { buttons: MOUSE_LEFT | MOUSE_MIDDLE, x: 0x1234, y: 0xFFFF, wheel_v: -120, wheel_h: 240 });
+        let mut out = Vec::new();
+        m.encode_into(&mut out);
+        assert_eq!(out, [0x03, 0x05, 0x12, 0x34, 0xFF, 0xFF, 0xFF, 0x88, 0x00, 0xF0]);
+        assert_eq!(InputEvent::decode(&out), Some(m));
+        assert_eq!(InputEvent::decode(&out[..9]), None, "short mouse");
+
+        let k = InputEvent::Key { code: 30, pressed: true }; // KEY_A
+        k.encode_into(&mut out);
+        assert_eq!(out, [0x04, 0x01, 0x00, 0x1E]);
+        assert_eq!(InputEvent::decode(&out), Some(k));
+        assert_eq!(InputEvent::decode(&out[..3]), None, "short key");
     }
 }

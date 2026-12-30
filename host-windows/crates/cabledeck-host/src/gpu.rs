@@ -23,7 +23,7 @@ use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
 };
 
-use crate::ffenc::Backend;
+use crate::ffenc::{Backend, EncoderChoice};
 
 pub const VENDOR_INTEL: u32 = 0x8086;
 pub const VENDOR_NVIDIA: u32 = 0x10DE;
@@ -186,49 +186,26 @@ impl Drop for GpuLoadMonitor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EncoderChoice {
-    /// Probe `Backend::PROBE_ORDER` (QSV → NVENC → AMF → x264) and keep the first that opens;
-    /// QSV/NVENC switch at runtime by the RTX power policy below.
-    Auto,
-    /// Only this backend (`--encoder` or `CABLEDECK_ENCODER`).
-    Fixed(Backend),
-}
-
-/// Env var that selects the encoder by hand: `auto|qsv|nvenc|amf|x264`.
-pub const ENCODER_ENV: &str = "CABLEDECK_ENCODER";
-
-impl EncoderChoice {
-    pub fn parse(s: &str) -> Option<Self> {
-        if s.trim().eq_ignore_ascii_case("auto") {
-            return Some(EncoderChoice::Auto);
-        }
-        Backend::parse(s).map(EncoderChoice::Fixed)
-    }
-
-    /// `CABLEDECK_ENCODER` if set and valid, else `Auto`.
-    pub fn from_env() -> Self {
-        match std::env::var(ENCODER_ENV) {
-            Ok(v) if !v.trim().is_empty() => Self::parse(&v).unwrap_or_else(|| {
-                log::warn!("{ENCODER_ENV}={v:?} tanınmadı (auto|qsv|nvenc|amf|x264); auto kullanılıyor");
-                EncoderChoice::Auto
-            }),
-            _ => EncoderChoice::Auto,
-        }
-    }
-}
-
 /// Utilisation (%) above which the dGPU counts as "under an active 3D load".
 const NVENC_ENTER_LOAD: f64 = 20.0;
 /// Hysteresis: go back to QSV below this.
 const NVENC_LEAVE_LOAD: f64 = 5.0;
 pub const POLICY_INTERVAL: Duration = Duration::from_secs(3);
 
+/// Smaller dGPUs (GTX 1650 class, 4 GB) stay out of the runtime switch: the load that would trigger
+/// it (a game) also fills their VRAM, and the frames would have to cross from the iGPU through the
+/// CPU into it. QSV encodes on the capture GPU without either.
+const NVENC_SWITCH_MIN_VRAM: u64 = 5 * 1024 * 1024 * 1024;
+
+fn switches_to_nvenc(capture_vendor: u32, nvidia_vram: Option<u64>, battery: bool) -> bool {
+    capture_vendor == VENDOR_INTEL && battery && nvidia_vram.is_some_and(|v| v >= NVENC_SWITCH_MIN_VRAM)
+}
+
 /// Decides the encoder `--encoder auto` tries first.
 ///
 /// The vendor of the GPU that captures (gpu_select) decides: Intel → QSV, NVIDIA → NVENC,
-/// AMD → AMF. Only a hybrid laptop (Intel iGPU captures, an NVIDIA dGPU is present) switches
-/// at runtime:
+/// AMD → AMF. Only a hybrid laptop (Intel iGPU captures, an NVIDIA dGPU with at least
+/// [`NVENC_SWITCH_MIN_VRAM`] is present) switches at runtime:
 ///
 /// * dGPU not in D0                   → QSV (do not even query its load)
 /// * dGPU in D0 with 3D load ≥ 20 %   → NVENC (it is awake anyway)
@@ -248,7 +225,11 @@ impl EncoderPolicy {
     pub fn new(choice: EncoderChoice, capture_vendor: u32) -> Self {
         let preferred = crate::gpu_select::backend_for_vendor(capture_vendor);
         let nvidia = find_vendor(VENDOR_NVIDIA).ok().flatten();
-        let hybrid = capture_vendor == VENDOR_INTEL && nvidia.is_some() && crate::gpu_select::has_battery();
+        let vram = crate::gpu_select::candidates()
+            .ok()
+            .and_then(|c| c.into_iter().find(|c| c.info.vendor_id == VENDOR_NVIDIA))
+            .map(|c| c.dedicated_vram);
+        let hybrid = switches_to_nvenc(capture_vendor, vram, crate::gpu_select::has_battery());
         Self { choice, nvidia, load: None, current: preferred, last_decision: None, dynamic: hybrid }
     }
 
@@ -315,5 +296,21 @@ impl EncoderPolicy {
             log::info!("RTX D0, 3D yükü %{util:.0} → {}", next.ffmpeg_name());
         }
         next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_roomy_dgpu_takes_over_from_qsv() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        // GTX 1650: 4 GB reported as slightly less.
+        assert!(!switches_to_nvenc(VENDOR_INTEL, Some(4 * GB - GB / 16), true));
+        assert!(switches_to_nvenc(VENDOR_INTEL, Some(6 * GB - GB / 16), true));
+        assert!(!switches_to_nvenc(VENDOR_INTEL, Some(8 * GB), false), "desktop");
+        assert!(!switches_to_nvenc(VENDOR_NVIDIA, Some(8 * GB), true), "already captured there");
+        assert!(!switches_to_nvenc(VENDOR_INTEL, None, true));
     }
 }

@@ -46,9 +46,9 @@ private val TurkishStrings = CableDeckStrings(
     statusWaitingKeyframe = "İlk video karesi bekleniyor…",
     btnStartSharing = "Paylaşımı Başlat",
     btnStopSharing = "Paylaşımı Durdur",
-    footerAoaReady = "AOA2 tak-çalıştır hazır • USB kablosunu PC'ye bağlayın",
+    footerAoaReady = "Tak-çalıştır hazır • USB kablosunu PC'ye bağlayın",
     footerAoaPermissionNeeded = "Bağlantı için ekrandaki USB erişim iznini onaylayın",
-    footerStreamingActive = "Doğrudan USB AOA2 yayını aktif",
+    footerStreamingActive = "Doğrudan USB yayını aktif",
     footerErrorPrefix = "Bağlantı hatası: ",
     cardStreamInputTitle = "Yayın & Giriş",
     settingResolution = "Çözünürlük",
@@ -63,9 +63,9 @@ private val TurkishStrings = CableDeckStrings(
     btnGithubRepo = "GitHub Deposu",
     btnReportIssue = "Sorun Bildir",
     cardAboutTitle = "Hakkında",
-    aboutSignature = "CableDeck v1.1.0 • Geliştirici: Halil Meşe",
+    aboutSignature = "CableDeck v1.2.0 • Geliştirici: Halil Meşe",
     canvasWaitingTitle = "PC USB bağlantısı bekleniyor",
-    canvasWaitingSubtitle = "AOA2 • Kablo takıldığında otomatik başlar"
+    canvasWaitingSubtitle = "Kablo takıldığında otomatik başlar"
 )
 
 private val EnglishStrings = CableDeckStrings(
@@ -79,9 +79,9 @@ private val EnglishStrings = CableDeckStrings(
     statusWaitingKeyframe = "Waiting for initial keyframe…",
     btnStartSharing = "Start Sharing",
     btnStopSharing = "Stop Sharing",
-    footerAoaReady = "AOA2 plug-and-play ready • Connect USB cable to PC",
+    footerAoaReady = "Plug-and-play ready • Connect USB cable to PC",
     footerAoaPermissionNeeded = "Approve the USB accessory permission prompt to connect",
-    footerStreamingActive = "Direct USB AOA2 stream active",
+    footerStreamingActive = "Direct USB stream active",
     footerErrorPrefix = "Connection error: ",
     cardStreamInputTitle = "Stream & Input",
     settingResolution = "Resolution",
@@ -96,9 +96,9 @@ private val EnglishStrings = CableDeckStrings(
     btnGithubRepo = "GitHub Repository",
     btnReportIssue = "Report an Issue",
     cardAboutTitle = "About",
-    aboutSignature = "CableDeck v1.1.0 • Developer: Halil Meşe",
+    aboutSignature = "CableDeck v1.2.0 • Developer: Halil Meşe",
     canvasWaitingTitle = "Waiting for PC USB connection",
-    canvasWaitingSubtitle = "AOA2 • Starts automatically when USB cable is plugged in"
+    canvasWaitingSubtitle = "Starts automatically when USB cable is plugged in"
 )
 
 fun stringsFor(language: AppLanguage): CableDeckStrings = when (language) {

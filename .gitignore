@@ -14,6 +14,9 @@ target/
 # Third-party binaries fetched by host-windows/scripts/setup-deps.ps1
 host-windows/third_party/
 
+# ---- Python (gui-linux) ----
+__pycache__/
+
 # ---- C++ / MSBuild / WDK (driver-idd) ----
 x64/
 Debug/

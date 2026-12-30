@@ -3,14 +3,16 @@
 //! This crate is the executable form of `docs/PROTOCOL.md`. Every constant and
 //! byte offset here must match that document exactly.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
 pub mod annexb;
 pub mod input;
 
-/// TCP port the Android app listens on (reached through the USB tethering gateway).
+/// Abstract Unix socket the Android app listens on for the adb tunnel (`localabstract:cabledeck`).
+pub const ADB_SOCKET: &str = "cabledeck";
+/// Default TCP port of `--connect` (e.g. the local end of an `adb forward`).
 pub const PORT: u16 = 27183;
 pub const PROTOCOL_VERSION: u32 = 1;
 /// "UD"
@@ -111,6 +113,15 @@ pub struct Packet {
     pub payload: Vec<u8>,
 }
 
+fn header_for(packet_type: u8, flags: u8, timestamp_us: u64, payload: &[u8]) -> io::Result<[u8; HEADER_LEN]> {
+    let limit = if packet_type == packet_type::CONTROL { MAX_CONTROL_PAYLOAD_LEN } else { MAX_PAYLOAD_LEN };
+    let len = u32::try_from(payload.len())
+        .ok()
+        .filter(|&l| l <= limit)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "payload exceeds protocol limit"))?;
+    Ok(Header::new(packet_type, flags, timestamp_us, len).encode())
+}
+
 /// Writes header + payload. The caller decides when to flush.
 pub fn write_packet<W: Write>(
     w: &mut W,
@@ -119,13 +130,33 @@ pub fn write_packet<W: Write>(
     timestamp_us: u64,
     payload: &[u8],
 ) -> io::Result<()> {
-    let limit = if packet_type == packet_type::CONTROL { MAX_CONTROL_PAYLOAD_LEN } else { MAX_PAYLOAD_LEN };
-    let len = u32::try_from(payload.len())
-        .ok()
-        .filter(|&l| l <= limit)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "payload exceeds protocol limit"))?;
-    w.write_all(&Header::new(packet_type, flags, timestamp_us, len).encode())?;
+    w.write_all(&header_for(packet_type, flags, timestamp_us, payload)?)?;
     w.write_all(payload)
+}
+
+/// Like [`write_packet`], but hands header and payload to the kernel in one gathered write
+/// (`writev`): one syscall, one segment and no copy of the payload into a user-space buffer.
+/// Use it on sockets, not behind a `BufWriter`.
+pub fn write_packet_vectored<W: Write>(
+    w: &mut W,
+    packet_type: u8,
+    flags: u8,
+    timestamp_us: u64,
+    payload: &[u8],
+) -> io::Result<()> {
+    let header = header_for(packet_type, flags, timestamp_us, payload)?;
+    let mut slices = [IoSlice::new(&header), IoSlice::new(payload)];
+    let mut left = &mut slices[..];
+    IoSlice::advance_slices(&mut left, 0); // drops an empty payload
+    while !left.is_empty() {
+        match w.write_vectored(left) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut left, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Reads exactly one packet. Unknown packet types are returned as-is so the
@@ -139,13 +170,12 @@ pub fn read_packet<R: Read>(r: &mut R) -> Result<Packet, ProtocolError> {
     Ok(Packet { header, payload })
 }
 
-/// Like [`read_packet`], but reads the payload into `payload` (cleared, capacity reused), so a
-/// long-lived reader does not allocate per packet.
+/// Like [`read_packet`], but reads the payload into `payload` (overwritten, capacity reused), so
+/// a long-lived reader neither allocates nor zeroes memory per packet.
 pub fn read_packet_into<R: Read>(r: &mut R, payload: &mut Vec<u8>) -> Result<Header, ProtocolError> {
     let mut hb = [0u8; HEADER_LEN];
     r.read_exact(&mut hb)?;
     let header = Header::decode(&hb)?;
-    payload.clear();
     payload.resize(header.payload_len as usize, 0);
     r.read_exact(payload)?;
     Ok(header)
@@ -231,6 +261,10 @@ pub struct Config {
     pub video: VideoConfig,
     /// `null` when no audio is sent.
     pub audio: Option<AudioConfig>,
+    /// INPUT kinds beyond pen and touch that this host injects (`"mouse"`, `"key"`, §6.4). Absent on
+    /// hosts that take pen and touch only: the client then keeps its mouse and keyboard to itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -255,6 +289,9 @@ pub struct AudioConfig {
 pub struct Ping {
     pub seq: u64,
     pub client_time_us: u64,
+    /// Capture → decoded image, average of the client's last measuring window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_us: Option<u64>,
 }
 
 /// §5.3
@@ -332,6 +369,66 @@ mod tests {
         assert!(r.is_empty());
     }
 
+    /// Accepts at most `max` bytes per call, across slice boundaries like a real socket.
+    struct Trickle {
+        out: Vec<u8>,
+        max: usize,
+        calls: usize,
+    }
+
+    impl Write for Trickle {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.write_vectored(&[IoSlice::new(b)])
+        }
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            self.calls += 1;
+            let mut n = 0;
+            for b in bufs {
+                let take = b.len().min(self.max - n);
+                self.out.extend_from_slice(&b[..take]);
+                n += take;
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn vectored_write_equals_plain_write_even_when_partial() {
+        let payload: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
+        for body in [&payload[..], &[]] {
+            let mut plain = Vec::new();
+            write_packet(&mut plain, packet_type::VIDEO, flags::KEYFRAME, 7, body).unwrap();
+            for max in [1, 5, HEADER_LEN, 17, 4096] {
+                let mut t = Trickle { out: Vec::new(), max, calls: 0 };
+                write_packet_vectored(&mut t, packet_type::VIDEO, flags::KEYFRAME, 7, body).unwrap();
+                assert_eq!(t.out, plain, "max {max}");
+                if max == 4096 {
+                    assert_eq!(t.calls, 1, "header and payload leave in one call");
+                }
+            }
+        }
+        let mut t = Trickle { out: Vec::new(), max: 9, calls: 0 };
+        let big = vec![0u8; MAX_CONTROL_PAYLOAD_LEN as usize + 1];
+        assert!(write_packet_vectored(&mut t, packet_type::CONTROL, 0, 0, &big).is_err());
+        assert!(t.out.is_empty(), "nothing is written for an oversized payload");
+    }
+
+    #[test]
+    fn read_into_reuses_the_buffer_for_shorter_and_longer_payloads() {
+        let mut wire = Vec::new();
+        for body in [&b"a longer payload"[..], b"short", b"", b"longer again than before"] {
+            write_packet(&mut wire, packet_type::INPUT, 0, 0, body).unwrap();
+        }
+        let (mut r, mut buf) = (&wire[..], Vec::new());
+        for body in [&b"a longer payload"[..], b"short", b"", b"longer again than before"] {
+            read_packet_into(&mut r, &mut buf).unwrap();
+            assert_eq!(buf, body);
+        }
+    }
+
     #[test]
     fn parses_hello_from_doc() {
         let json = r#"{
@@ -356,10 +453,12 @@ mod tests {
             version: 1,
             video: VideoConfig { codec: "hevc".into(), width: 2560, height: 1600, fps: 120, bitrate_kbps: 40000 },
             audio: None,
+            input: Vec::new(),
         });
         let v: serde_json::Value = serde_json::from_slice(&cfg.to_payload()).unwrap();
         assert_eq!(v["type"], "config");
         assert!(v["audio"].is_null());
+        assert!(v.get("input").is_none(), "hosts without mouse / keyboard send the v1.1.0 config unchanged");
 
         let rk = ControlMessage::from_payload(br#"{"type":"request_keyframe"}"#).unwrap();
         assert_eq!(rk, ControlMessage::RequestKeyframe);

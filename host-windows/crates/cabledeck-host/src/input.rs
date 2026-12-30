@@ -43,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-use crate::{display, telemetry};
+use crate::{display, telemetry, Options};
 
 /// Windows pen pressure range.
 const PEN_PRESSURE_MAX: u32 = 1024;
@@ -260,6 +260,14 @@ impl Drop for Device {
     }
 }
 
+/// The devices are created on the first INPUT packet, not when the session starts.
+pub const EAGER: bool = false;
+
+/// INPUT kinds beyond pen and touch, for `config.input`: none on Windows.
+pub fn extra_kinds(_opts: &Options) -> Vec<String> {
+    Vec::new()
+}
+
 /// Lazily created synthetic devices for one streaming session.
 pub struct Injector {
     gdi: String,
@@ -284,8 +292,8 @@ pub struct Injector {
 }
 
 impl Injector {
-    /// `pen` / `touch` false: that input kind is ignored (GUI toggles, `--no-pen`, `--no-touch`).
-    pub fn new(gdi: String, pen: bool, touch: bool) -> Self {
+    /// `opts.pen` / `opts.touch` false: that input kind is ignored (GUI toggles, `--no-pen`, `--no-touch`).
+    pub fn new(gdi: String, opts: &Options) -> Self {
         Self {
             gdi,
             rect: None,
@@ -293,8 +301,8 @@ impl Injector {
             rect_at: None,
             pen: None,
             touch: None,
-            pen_disabled: !pen,
-            touch_disabled: !touch,
+            pen_disabled: !opts.pen,
+            touch_disabled: !opts.touch,
             pen_tracker: PenTracker::default(),
             touch_tracker: TouchTracker::default(),
             touch_frames: [TouchFrame::default(); MAX_CONTACTS],
@@ -392,6 +400,7 @@ impl Injector {
                 });
                 self.touch_frame(&contacts[..count]);
             }
+            Some(InputEvent::Mouse(_) | InputEvent::Key { .. }) => {} // never advertised (extra_kinds)
             None => log::debug!("bilinmeyen/bozuk INPUT paketi ({} bayt) yok sayıldı", payload.len()),
         }
         self.log_stats();

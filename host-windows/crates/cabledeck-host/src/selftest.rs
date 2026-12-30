@@ -75,14 +75,8 @@ pub fn run(opts: &Options) -> Result<()> {
     let (mut bytes, mut keys, mut first_ok) = (0usize, 0usize, false);
     let t0 = Instant::now();
     for i in 0..n {
-        if enc.backend().uses_sw_frames() {
-            let planes = enc.begin_sw_frame()?;
-            cap.read_nv12(planes)?;
-        } else {
-            let (tex, sub) = enc.begin_hw_frame()?;
-            cap.copy_nv12_to(&tex, sub);
-        }
-        enc.submit(i * 1_000_000 / fps as u64, i == 120)?;
+        video::load_frame(&mut enc, &mut cap)?;
+        video::submit_frame(&mut enc, &mut cap, i * 1_000_000 / fps as u64, i == 120)?;
         while let Some(p) = enc.receive()? {
             if bytes == 0 {
                 first_ok = p.keyframe && annexb::parameter_sets(backend.codec(), &p.data).is_some();
@@ -106,6 +100,19 @@ pub fn run(opts: &Options) -> Result<()> {
     // 3) The real video thread for 2 s (event-driven capture + forced IDR).
     let shared = Arc::new(Shared::new(None));
     let (tx, rx) = mpsc::sync_channel(256);
+    // Stands in for the session writer: takes packets off the queue, so the video thread sees no backlog.
+    let consumer = {
+        let shared = shared.clone();
+        thread::spawn(move || {
+            rx.into_iter()
+                .inspect(|p: &crate::session::OutPacket| {
+                    if p.packet_type == packet_type::VIDEO {
+                        shared.video_queued.fetch_sub(1, Ordering::AcqRel);
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+    };
     let (ready_tx, ready_rx) = mpsc::channel();
     let (start_tx, start_rx) = mpsc::channel();
     let mode = Mode { width: 0, height: 0, fps, bitrate_kbps: kbps };
@@ -122,8 +129,8 @@ pub fn run(opts: &Options) -> Result<()> {
     let (aready_tx, aready_rx) = mpsc::channel();
     let (astart_tx, astart_rx) = mpsc::channel();
     let at = {
-        let (shared, tx) = (shared.clone(), tx.clone());
-        thread::spawn(move || audio::run(shared, tx, aready_tx, astart_rx))
+        let (opts, shared, tx) = (opts.clone(), shared.clone(), tx.clone());
+        thread::spawn(move || audio::run(opts, shared, tx, aready_tx, astart_rx))
     };
     let audio_cfg = aready_rx.recv_timeout(Duration::from_secs(5)).ok().flatten();
     let _ = astart_tx.send(());
@@ -134,7 +141,7 @@ pub fn run(opts: &Options) -> Result<()> {
     let _ = at.join();
 
     let (mut v, mut vk, mut a) = (0, 0, 0);
-    while let Ok(p) = rx.try_recv() {
+    for p in consumer.join().unwrap_or_default() {
         match p.packet_type {
             packet_type::VIDEO => {
                 v += 1;

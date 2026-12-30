@@ -8,6 +8,8 @@ olarak kodlar, sesi Opus ile sıkıştırır; cihazdaki uygulama donanım kod ç
 gecikmeli oynatır. S-Pen (basınç, eğim, havada imleç, silgi, yan tuş) ve çoklu dokunma Windows'a yerel kalem / dokunmatik girdisi
 olarak iletilir.
 
+Linux'ta (KDE Plasma / Wayland) aynı motor adb üzerinden çalışır: bkz. [Linux](#linux).
+
 **Secure Boot uyumludur:** test imzası (`bcdedit /set testsigning on`) gerekmez. Çekirdek
 sürücüleri (VDD, VB-Cable, UsbDk) üreticileri tarafından imzalıdır; AOA2 için yalnızca Windows'un
 kendi `winusb.sys`'i kullanılır (bkz. [USB bağlantısı](#usb-bağlantısı-aoa2)).
@@ -50,8 +52,9 @@ konum ayarını her bağlantıda hatırlar.
 ## Kodlayıcılar
 
 `cabledeck-host` önce sanal ekranın çizileceği GPU'yu seçer (DXGI: etkin monitör çıkışları,
-ayrılmış VRAM). Dizüstünde entegre GPU tercih edilir, harici GPU uykuda kalır; RTX zaten uyanık ve
-yükteyse NVENC'e geçilir. Her aday gerçek bir `avcodec_open2` denemesiyle test edilir:
+ayrılmış VRAM). Dizüstünde entegre GPU tercih edilir, harici GPU uykuda kalır; 5 GB ve üzeri
+VRAM’li harici GPU zaten uyanık ve yükteyse NVENC’e geçilir (GTX 1650 gibi 4 GB kartlarda
+Quick Sync’te kalınır). Yakalama NVIDIA GPU’sundaysa NVENC kareleri kopyasız (D3D11) alır. Her aday gerçek bir `avcodec_open2` denemesiyle test edilir:
 
 | Sıra | Kodlayıcı | Donanım |
 |---|---|---|
@@ -128,7 +131,74 @@ cabledeck-host.exe --self-test  # tablet olmadan: kodlayıcı + yakalama + ses t
 cabledeck-host.exe --help
 ```
 
-## Kaynaktan derleme
+## Linux
+
+Denendiği sistem: CachyOS, KDE Plasma 6 (KWin, Wayland), PipeWire, RTX 4060 Laptop + Intel iGPU,
+Samsung SM-X820. Hazır paket yoktur, kaynaktan derlenir.
+
+**1. Derleme** (Arch / CachyOS paketleri ve [rustup](https://rustup.rs) ile kararlı Rust)
+
+```bash
+sudo pacman -S --needed base-devel ffmpeg pipewire wayland libglvnd libdrm libpulse android-tools \
+    intel-media-driver gtk4 python-gobject    # Intel VA-API, kontrol paneli
+cd host-windows
+cargo build --release          # target/release/cabledeck-host
+```
+
+**2. İzinler** (bir kez; program taşınırsa yeniden)
+
+```bash
+target/release/cabledeck-host setup      # KWin'in sanal ekran izni, uinput denetimi
+target/release/cabledeck-host selftest   # tablet olmadan kodlayıcı, yakalama, ses, uinput testi
+```
+
+`setup`, `~/.local/share/applications/com.halil.cabledeck.host.desktop` dosyasını yazar; geri almak
+için `setup --remove`.
+
+**3. Tablet:** Geliştirici seçeneklerinden **USB hata ayıklama**'yı açın, kabloyu takın ve
+bilgisayara izin verin; `adb devices` cihazı `device` olarak göstermelidir. adb bağlantısını
+dinleyen uygulama sürümü gerekir (1.1.0 APK'sı dinlemez). Kaynaktan, JDK 17 ve Android SDK ile:
+
+```bash
+cd client-android
+sh ./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk   # imzalı sürümün yanına kurulur
+```
+
+**4. Çalıştırma:** kontrol paneli (depo kökünden):
+
+```bash
+gui-linux/cabledeck              # Paylaşımı Başlat / Durdur, kodlayıcı, FPS, gecikme, Sorun Bildir
+gui-linux/cabledeck --install    # uygulama menüsüne ekler (--uninstall kaldırır)
+```
+
+Pencere kapanınca paylaşım da durur. Panel olmadan, `host-windows` içinden:
+
+```bash
+target/release/cabledeck-host        # Ctrl+C ile durur
+target/release/cabledeck-host diag   # başka bir terminalde: canlı durum, fps, gecikme, sorun tespiti
+```
+
+Tabletin çözünürlüğünde ve hızında bir sanal ekran açılır, ses "CableDeck" çıkışına geçer (durunca
+eskisine döner), dokunma, kalem ve tablete bağlı fare / klavye bilgisayara iletilir. Tünel
+kendiliğinden kurulur. Elle kurmak için:
+
+```bash
+adb forward tcp:27183 localabstract:cabledeck
+target/release/cabledeck-host --connect 127.0.0.1:27183
+```
+
+| Seçenek | |
+|---|---|
+| `--encoder auto\|vaapi\|vaapi-h264\|nvenc\|nvenc-hevc\|x264` | `auto`: `hevc_vaapi` → `h264_vaapi` → `h264_nvenc` → `hevc_nvenc` → `libx264` |
+| `--display mirror` | Sanal ekran yerine var olan ekranı yansıtır |
+| `--transport aoa` | adb yerine AOA2 (USB hata ayıklama gerekmez) |
+
+2800 × 1752 @ 120 Hz, `hevc_vaapi` (Intel iGPU, kopyasız), USB 2.0, sürekli hareketli görüntü: 120 fps,
+yakalamadan çözülmüş kareye ortalama 22 ms, host bir çekirdeğin ~%12'si; NVIDIA GPU uykuda kalır.
+Ekran duruyorsa kare gönderilmez.
+
+## Kaynaktan derleme (Windows)
 
 Gereksinimler: Rust (MSVC araç zinciri), Visual Studio Build Tools (C derleyicisi), JDK 17 ve
 Android SDK (APK için). Kontrol paneli ve kurucu Windows'la gelen .NET Framework 4 `csc.exe` ile
@@ -148,7 +218,7 @@ sabitlenmiştir ve SHA256 ile doğrulanır.
 ## Depo yapısı
 
 ```
-host-windows/    cabledeck-host (Rust): bağlantı, yakalama, kodlama, ses, oturum
+host-windows/    cabledeck-host (Rust, Windows + Linux): bağlantı, yakalama, kodlama, ses, oturum
 client-android/  Android istemci (Kotlin): MediaCodec çözme, A/V senkron, girdi
 gui/             CableDeck.exe kontrol paneli (C# WinForms, .NET Framework 4)
 installer/       CableDeck-Setup.exe (C# WinForms, .NET Framework 4)

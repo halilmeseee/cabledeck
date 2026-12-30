@@ -28,6 +28,10 @@ if (-not $SkipHost) {
     if (-not $env:FFMPEG_DIR -and -not (Test-Path (Join-Path $hostDir 'third_party\ffmpeg\lib\avcodec.lib'))) {
         & (Join-Path $hostDir 'scripts\setup-deps.ps1')
     }
+    # Keep this computer's paths (user profile, checkout) out of the released binary. The encoded form
+    # survives spaces in paths.
+    $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=~", "--remap-path-prefix=$repo=.",
+        '-Clink-arg=/PDBALTPATH:%_PDB%') -join [char]0x1f
     Push-Location $hostDir
     try {
         cargo build --release -p cabledeck-host

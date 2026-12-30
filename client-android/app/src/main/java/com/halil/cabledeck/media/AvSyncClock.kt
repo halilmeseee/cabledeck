@@ -13,6 +13,9 @@ class AvSyncClock(
     private var offsetDeltaEwma: Double = 0.0
     private var videoLatencyEwma: Double = 0.0
     private var hasVideoSample: Boolean = false
+    private var windowFrames: Int = 0
+    private var windowSumUs: Long = 0L
+    private var windowMaxUs: Long = 0L
 
     @Volatile private var _hasOffset: Boolean = false
     @Volatile private var _rttUs: Long = 0L
@@ -63,6 +66,9 @@ class AvSyncClock(
         synchronized(lock) {
             if (!_hasOffset) return
             val sampleLatencyUs = nowLocal - (hostTsUs - _offsetUs)
+            windowFrames++
+            windowSumUs += sampleLatencyUs
+            windowMaxUs = maxOf(windowMaxUs, sampleLatencyUs)
             if (!hasVideoSample) {
                 videoLatencyEwma = sampleLatencyUs.toDouble()
                 _videoLatencyUs = sampleLatencyUs
@@ -72,6 +78,17 @@ class AvSyncClock(
                 _videoLatencyUs = videoLatencyEwma.roundToLong()
             }
         }
+    }
+
+    /** Decoded frames since the last call, with their average and worst latency. */
+    data class VideoWindow(val frames: Int, val averageUs: Long, val maxUs: Long)
+
+    fun takeVideoWindow(): VideoWindow = synchronized(lock) {
+        val w = VideoWindow(windowFrames, if (windowFrames > 0) windowSumUs / windowFrames else 0L, windowMaxUs)
+        windowFrames = 0
+        windowSumUs = 0L
+        windowMaxUs = 0L
+        w
     }
 
     fun audioSkewUs(hostTsUs: Long, bufferedAudioUs: Long): Long {
@@ -95,6 +112,9 @@ class AvSyncClock(
             offsetDeltaEwma = 0.0
             videoLatencyEwma = 0.0
             hasVideoSample = false
+            windowFrames = 0
+            windowSumUs = 0L
+            windowMaxUs = 0L
             _hasOffset = false
             _rttUs = 0L
             _offsetUs = 0L

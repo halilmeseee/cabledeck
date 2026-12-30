@@ -14,12 +14,12 @@
 #>
 param(
     [switch]$Force,
-    [string]$Tag = 'autobuild-2026-12-05-12-43',
-    [string]$Asset = 'ffmpeg-n9.1-10-g918444b930-win64-gpl-shared-9.1.zip',
-    [string]$Sha256 = '83ec4c92ed53b5d9557078e0345089c48897469a9136a858031f1a65c6156d56',
+    [string]$Tag = 'autobuild-2026-11-30-12-45',
+    [string]$Asset = 'ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip',
+    [string]$Sha256 = '65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4',
     # FFmpeg version string of that build and the FFmpeg commit it was built from.
-    [string]$Version = 'n9.1-10-g918444b930-20261205',
-    [string]$Commit = '918444b930d1a89176b21e131d013d26c53748c9'
+    [string]$Version = 'n9.1-7-gb19b76de55-20261130',
+    [string]$Commit = 'b19b76de5528db185d0887a931957afbb16d3194'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

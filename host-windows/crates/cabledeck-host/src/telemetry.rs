@@ -1,7 +1,8 @@
 //! Live telemetry for `cabledeck-host diag` (diag.rs).
 //!
 //! The streaming threads write what they see into one process-wide record (cheap: a mutex and a
-//! few fields per event). A named pipe server (`\\.\pipe\cabledeck-diag`, local clients only)
+//! few fields per event). Linux serves the same snapshot on a Unix socket (`linux/diag.rs`); on
+//! Windows a named pipe server (`\\.\pipe\cabledeck-diag`, local clients only)
 //! hands every client one JSON snapshot of it and closes; monitor geometry is read live at
 //! snapshot time, so it is always the current layout.
 
@@ -10,6 +11,15 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
+#[cfg(target_os = "linux")]
+pub use crate::linux::diag::serve;
+#[cfg(target_os = "linux")]
+use crate::linux::outputs::{is_virtual_display, monitors, monitors_json, virtual_screen};
+
+#[cfg(windows)]
+use crate::display::is_virtual_display;
+
+#[cfg(windows)]
 pub const PIPE_NAME: &str = r"\\.\pipe\cabledeck-diag";
 
 /// One error with the moment it happened.
@@ -37,6 +47,8 @@ pub struct Telemetry {
     /// `winusb` (cabledeck-aoa.inf bound and open), `unbound` (accessory without our driver),
     /// `opening` (WinUSB not ready yet).
     pub driver: Option<&'static str>,
+    /// Why the connected tablet cannot be reached over adb (Linux).
+    pub adb: Option<String>,
     pub usb_write_err: Stamped,
     pub usb_read_err: Stamped,
     pub usb_write_timeouts: u64,
@@ -62,6 +74,11 @@ pub struct Telemetry {
     pub mbps_now: f64,
     pub fps_avg5: Option<f64>,
     pub mbps_avg5: Option<f64>,
+    /// Average time per frame on this computer, same 5 s window.
+    pub capture_ms: Option<f64>,
+    pub encode_ms: Option<f64>,
+    /// Capture → decoded on the tablet, as the tablet measured it (newer clients).
+    pub latency_ms: Option<f64>,
     pub frames: u64,
     pub last_frame: Option<Instant>,
     // Audio
@@ -80,6 +97,11 @@ pub struct Telemetry {
     pub sendinput_frames: u64,
     pub last_raw: Option<(u16, u16)>,
     pub last_px: Option<(i32, i32)>,
+    /// Mouse and key events (Linux hosts).
+    pub mouse_packets: u64,
+    pub key_packets: u64,
+    /// Why input cannot be injected at all (Linux: no access to /dev/uinput).
+    pub input_error: Option<String>,
     /// ptPixelLocation as passed to InjectSyntheticPointerInput (virtual-screen relative).
     pub last_inject_pt: Option<(i32, i32)>,
     pub virtual_origin: (i32, i32),
@@ -110,8 +132,9 @@ pub fn usb_read_error(text: String) {
     with(|t| t.usb_read_err.set(text))
 }
 
-pub fn ping(client_time_us: u64) {
+pub fn ping(client_time_us: u64, latency_us: Option<u64>) {
     with(|t| {
+        t.latency_ms = latency_us.map(|us| (us as f64 / 100.0).round() / 10.0);
         let now = Instant::now();
         if let Some((at, client)) = t.prev_ping {
             let arrival = now.duration_since(at).as_micros() as i64;
@@ -133,6 +156,9 @@ pub fn session_started() {
         t.mbps_now = 0.0;
         t.fps_avg5 = None;
         t.mbps_avg5 = None;
+        t.capture_ms = None;
+        t.encode_ms = None;
+        t.latency_ms = None;
         t.last_frame = None;
         t.audio_packets = 0;
         t.audio_bytes = 0;
@@ -141,6 +167,8 @@ pub fn session_started() {
         t.audio_error = None;
         t.pen_packets = 0;
         t.touch_packets = 0;
+        t.mouse_packets = 0;
+        t.key_packets = 0;
         t.injected = 0;
         t.inject_failures = 0;
         t.sendinput_frames = 0;
@@ -176,7 +204,7 @@ pub fn snapshot() -> Value {
         json!({
             "gdi": g,
             "on_desktop": m.is_some(),
-            "virtual": crate::display::is_virtual_display(g),
+            "virtual": is_virtual_display(g),
             "rc_monitor": m.map(|m| json!([m.rect.0, m.rect.1, m.rect.2, m.rect.3])),
         })
     });
@@ -191,6 +219,7 @@ pub fn snapshot() -> Value {
             "path": t.usb_path,
             "usbdk": t.usbdk,
             "driver": t.driver,
+            "adb": t.adb,
             "last_write_error": stamped(&t.usb_write_err),
             "last_read_error": stamped(&t.usb_read_err),
             "write_timeouts": t.usb_write_timeouts,
@@ -215,6 +244,9 @@ pub fn snapshot() -> Value {
             "mbps_now": t.mbps_now,
             "fps_avg5": t.fps_avg5,
             "mbps_avg5": t.mbps_avg5,
+            "capture_ms": t.capture_ms,
+            "encode_ms": t.encode_ms,
+            "latency_ms": t.latency_ms,
             "frames": t.frames,
             "last_frame_age_ms": age_ms(t.last_frame),
         },
@@ -235,10 +267,13 @@ pub fn snapshot() -> Value {
         "input": {
             "pen_packets": t.pen_packets,
             "touch_packets": t.touch_packets,
+            "error": t.input_error,
+            "mouse_packets": t.mouse_packets,
+            "key_packets": t.key_packets,
             "injected": t.injected,
             "failures": t.inject_failures,
             "sendinput_frames": t.sendinput_frames,
-            "mode": if t.sendinput_frames > 0 { "sentetik pointer + SendInput yedeği" } else { "sentetik pointer" },
+            "mode": if cfg!(target_os = "linux") { "uinput" } else if t.sendinput_frames > 0 { "sentetik pointer + SendInput yedeği" } else { "sentetik pointer" },
             "pen_disabled": t.pen_disabled,
             "touch_disabled": t.touch_disabled,
             "last_raw": t.last_raw.map(|r| json!([r.0, r.1])),
@@ -251,6 +286,7 @@ pub fn snapshot() -> Value {
     })
 }
 
+#[cfg(windows)]
 /// One monitor on the desktop: GDI name, `rcMonitor` (left, top, right, bottom), primary.
 pub struct Monitor {
     pub name: String,
@@ -258,6 +294,7 @@ pub struct Monitor {
     pub primary: bool,
 }
 
+#[cfg(windows)]
 /// Every monitor attached to the desktop, in this process's DPI context.
 pub fn monitors() -> Vec<Monitor> {
     use windows::core::BOOL;
@@ -286,6 +323,7 @@ pub fn monitors() -> Vec<Monitor> {
     out
 }
 
+#[cfg(windows)]
 pub fn monitors_json(list: &[Monitor]) -> Value {
     Value::Array(
         list.iter()
@@ -294,12 +332,14 @@ pub fn monitors_json(list: &[Monitor]) -> Value {
     )
 }
 
+#[cfg(windows)]
 /// Virtual screen (bounding box of all monitors): [left, top, right, bottom].
 pub fn virtual_screen() -> Value {
     let (x, y, w, h) = crate::input::virtual_screen();
     json!([x, y, x + w, y + h])
 }
 
+#[cfg(windows)]
 /// Serves snapshots on [`PIPE_NAME`] for the life of the process.
 pub fn serve() {
     let spawned = std::thread::Builder::new().name("diag-pipe".into()).spawn(|| {

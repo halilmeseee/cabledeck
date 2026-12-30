@@ -1,4 +1,4 @@
-//! Video thread: capture → (QSV | NVENC | AMF | x264) → VIDEO packets.
+//! Video thread: capture → encoder (`ffenc::Backend`) → VIDEO packets.
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
@@ -9,19 +9,26 @@ use cabledeck_protocol::{annexb, flags, packet_type};
 
 use crate::capture::Capturer;
 use crate::clock;
-use crate::ffenc::{Backend, VideoEncoder};
-use crate::gpu::{EncoderChoice, EncoderPolicy};
+use crate::ffenc::{Backend, EncoderChoice, VideoEncoder};
+use crate::gpu::EncoderPolicy;
+use crate::monitor::Target;
 use crate::pacer::FramePacer;
 use crate::session::{Mode, OutPacket, Shared};
 
 /// Encoder reopens in a row before the session gives up.
 const MAX_ENCODER_RESETS: u32 = 3;
-/// Latest-frame-wins: with this many VIDEO packets still waiting for the writer, new P-frames
-/// are dropped and an IDR is requested instead of letting latency pile up during heavy motion.
-/// The writer then discards everything older than that IDR (session::drop_stale_video).
+/// Latest-frame-wins: with this many VIDEO packets not yet on the wire, no new frame is taken.
+/// The capture keeps only the newest image meanwhile, and the encoder never sees the skipped ones,
+/// so the reference chain stays intact and no IDR (a large burst on a slow link) is needed.
 const MAX_VIDEO_BACKLOG: usize = 3;
-/// Minimum gap between backlog-triggered IDRs.
-const BACKLOG_IDR_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(500);
+/// How often a backed-up link is looked at again.
+const BACKLOG_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Longest wait for a new image. Capture wakes us as soon as one is there, so this only bounds how
+/// late a static screen notices a keyframe request or the end of the session.
+const IDLE_WAIT_MS: u32 = 33;
+/// The same wait while a keyframe is due: then the last image is encoded again.
+const KEYFRAME_WAIT_MS: u32 = 4;
 
 pub struct VideoReady {
     pub width: u32,
@@ -29,9 +36,68 @@ pub struct VideoReady {
     pub backend: Backend,
 }
 
+#[cfg(windows)]
 fn open_encoder(backend: Backend, cap: &Capturer, mode: &Mode) -> Result<VideoEncoder> {
-    let device = (backend == Backend::Qsv).then(|| cap.device());
-    VideoEncoder::open(backend, device, cap.width, cap.height, mode.fps, mode.bitrate_kbps)
+    let open = |device| VideoEncoder::open(backend, device, cap.width, cap.height, mode.fps, mode.bitrate_kbps);
+    match backend {
+        Backend::Qsv => open(Some(cap.device())),
+        // Captured on the NVIDIA GPU itself: NVENC takes the texture, no round trip through the CPU.
+        Backend::Nvenc if cap.vendor == crate::gpu::VENDOR_NVIDIA => open(Some(cap.device())).or_else(|e| {
+            log::warn!("NVENC kopyasız yol açılamadı ({e:#}); kareler sistem belleğinden yüklenecek");
+            open(None)
+        }),
+        _ => open(None),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_encoder(backend: Backend, cap: &Capturer, mode: &Mode) -> Result<VideoEncoder> {
+    let node = crate::gpu::vaapi_render_node();
+    let mut enc = VideoEncoder::open(backend, node.as_deref(), cap.format, cap.width, cap.height, mode.fps, mode.bitrate_kbps)?;
+    if backend.is_vaapi() {
+        match enc.surfaces().and_then(|s| cap.draw_into(Some(&s))) {
+            Ok(()) => {
+                log::info!("Görüntü doğrudan kodlayıcının yüzeyine çiziliyor (kopyasız)");
+                return Ok(enc);
+            }
+            Err(e) => log::warn!("Kopyasız yol açılamadı ({e:#}); görüntü sistem belleğinden yükleniyor"),
+        }
+    }
+    cap.draw_into(None)?;
+    Ok(enc)
+}
+
+/// Moves the newest image into the encoder's input frame. Failing here ends the session.
+#[cfg(windows)]
+pub(crate) fn load_frame(enc: &mut VideoEncoder, cap: &mut Capturer) -> Result<()> {
+    if !enc.uses_hw_frames() {
+        cap.read_nv12(enc.begin_sw_frame()?)
+    } else {
+        let (tex, sub) = enc.begin_hw_frame()?;
+        cap.copy_nv12_to(&tex, sub);
+        Ok(())
+    }
+}
+
+/// Encodes the loaded frame. Failing here reopens the encoder.
+#[cfg(windows)]
+pub(crate) fn submit_frame(enc: &mut VideoEncoder, _cap: &mut Capturer, ts: u64, force: bool) -> Result<()> {
+    enc.submit(ts, force)
+}
+
+/// The encoder reads the captured image in place: nothing to move.
+#[cfg(target_os = "linux")]
+pub(crate) fn load_frame(_enc: &mut VideoEncoder, _cap: &mut Capturer) -> Result<()> {
+    Ok(())
+}
+
+/// Encodes the newest image. Failing here reopens the encoder.
+#[cfg(target_os = "linux")]
+pub(crate) fn submit_frame(enc: &mut VideoEncoder, cap: &mut Capturer, ts: u64, force: bool) -> Result<()> {
+    match cap.surface() {
+        Some(i) => enc.submit_surface(i, ts, force),
+        None => cap.with_image(|data, stride| enc.submit_image(data, stride, ts, force)),
+    }
 }
 
 /// Backends to try, in order. A fixed choice (`--encoder` / `CABLEDECK_ENCODER`) is tried alone;
@@ -80,7 +146,7 @@ pub(crate) fn open_first(order: &[Backend], cap: &Capturer, mode: &Mode, codecs:
 
 #[allow(clippy::too_many_arguments)] // thread entry: session state handed over once
 pub fn run(
-    gdi_name: String,
+    target: Target,
     mode: Mode,
     choice: EncoderChoice,
     codecs: Vec<&'static str>,
@@ -90,11 +156,11 @@ pub fn run(
     start: Receiver<()>,
 ) {
     let setup = || -> Result<(Capturer, VideoEncoder, EncoderPolicy)> {
-        let cap = Capturer::new(&gdi_name, mode.fps)?;
+        let cap = Capturer::new(&target, mode.fps)?;
         let mut policy = EncoderPolicy::new(choice, cap.vendor);
         let preferred = policy.decide();
         let enc = open_first(&candidates(choice, preferred), &cap, &mode, &codecs)?;
-        if enc.backend() != preferred || !matches!(enc.backend(), Backend::Qsv | Backend::Nvenc) {
+        if enc.backend() != preferred {
             // The policy's pick does not work here: stop the QSV/NVENC runtime switching.
             policy.disable_switching();
         }
@@ -127,6 +193,25 @@ pub fn run(
     shared.abort();
 }
 
+/// Where a frame's time goes on this computer, summed over the logging interval.
+#[derive(Default)]
+struct Timing {
+    frames: u32,
+    /// From the compositor's timestamp until the encoder takes the image.
+    capture_us: u64,
+    /// From there until the packet is ready to send.
+    encode_us: u64,
+}
+
+impl Timing {
+    /// Averages in ms (capture, encode); starts over.
+    fn take(&mut self) -> (f64, f64) {
+        let t = std::mem::take(self);
+        let ms = |us: u64| us as f64 / 1000.0 / t.frames.max(1) as f64;
+        (ms(t.capture_us), ms(t.encode_us))
+    }
+}
+
 fn stream(
     cap: &mut Capturer,
     enc: &mut VideoEncoder,
@@ -141,12 +226,15 @@ fn stream(
     let mut wait_for_idr = false;
     // Consecutive encoder failures; each one reopens the encoder.
     let mut encoder_failures = 0u32;
-    let mut last_backlog_idr: Option<std::time::Instant> = None;
     let mut stats = (std::time::Instant::now(), 0u32, 0usize); // (since, frames, bytes)
+    let mut timing = Timing::default();
     let mut gui_stats = (std::time::Instant::now(), 0u32, 0usize); // same, 1 s window for the GUI
-    // Encode no faster than the mode's refresh rate (tablet panel); see pacer.rs.
-    let mut pacer = FramePacer::new(mode.fps);
-    log::info!("Kare hızı sınırı: {} fps (aralık {} µs)", mode.fps, pacer.interval().as_micros());
+    // Encode no faster than the mode's refresh rate (tablet panel); see pacer.rs. A PipeWire cast is
+    // already limited to that rate and wakes us per image: waiting for a slot of our own clock would
+    // only add latency, so there the pacer just guards against a compositor that ignores the limit.
+    let limit = if cfg!(target_os = "linux") { mode.fps + mode.fps / 8 } else { mode.fps };
+    let mut pacer = FramePacer::new(limit);
+    log::info!("Kare hızı sınırı: {limit} fps (aralık {} µs)", pacer.interval().as_micros());
 
     while !shared.stop.load(Ordering::Relaxed) {
         if policy.is_auto() && policy.due() {
@@ -170,8 +258,8 @@ fn stream(
         if gui_stats.0.elapsed().as_secs() >= 1 {
             let secs = gui_stats.0.elapsed().as_secs_f64();
             let (fps, mbps) = ((gui_stats.1 as f64 / secs).round(), (gui_stats.2 as f64 * 8.0 / secs / 1e5).round() / 10.0);
-            crate::status::emit(crate::status::json!({"ev": "fps", "fps": fps, "mbps": mbps}));
             crate::telemetry::with(|t| {
+                crate::status::emit(crate::status::json!({"ev": "fps", "fps": fps, "mbps": mbps, "latency_ms": t.latency_ms}));
                 t.fps_now = fps;
                 t.mbps_now = mbps;
                 t.encoder = Some(enc.backend().ffmpeg_name());
@@ -181,16 +269,29 @@ fn stream(
         if stats.0.elapsed().as_secs() >= 5 {
             let secs = stats.0.elapsed().as_secs_f64();
             let (fps, mbps) = (stats.1 as f64 / secs, stats.2 as f64 * 8.0 / secs / 1e6);
-            log::info!("Video: {fps:.0} fps, {mbps:.1} Mbit/s");
+            let (capture_ms, encode_ms) = timing.take();
+            log::info!("Video: {fps:.0} fps, {mbps:.1} Mbit/s, yakalama {capture_ms:.1} ms, kodlama {encode_ms:.1} ms");
+            #[cfg(target_os = "linux")]
+            {
+                let (received, superseded) = cap.counters();
+                log::debug!("Yakalama: toplam {received} görüntü geldi, {superseded} yenisiyle değiştirildi");
+            }
             crate::telemetry::with(|t| {
                 t.fps_avg5 = Some((fps * 10.0).round() / 10.0);
                 t.mbps_avg5 = Some((mbps * 10.0).round() / 10.0);
+                t.capture_ms = Some((capture_ms * 10.0).round() / 10.0);
+                t.encode_ms = Some((encode_ms * 10.0).round() / 10.0);
             });
             stats = (std::time::Instant::now(), 0, 0);
         }
         pacer.wait();
+        // A requested keyframe goes out anyway: the writer drops every queued frame older than it.
+        if shared.video_queued.load(Ordering::Acquire) >= MAX_VIDEO_BACKLOG && !shared.force_keyframe.load(Ordering::Acquire) {
+            std::thread::sleep(BACKLOG_POLL);
+            continue;
+        }
         let force = shared.force_keyframe.swap(false, Ordering::AcqRel);
-        let acquired = cap.acquire(8)?;
+        let acquired = cap.acquire(if force { KEYFRAME_WAIT_MS } else { IDLE_WAIT_MS })?;
         if cap.take_reset() {
             // Duplication was re-created (Win+Shift+S, UAC...): the next frame goes out as an IDR,
             // and the writer drops every queued frame older than it (drop_stale_video).
@@ -211,14 +312,13 @@ fn stream(
         last_ts = ts;
         pacer.frame_taken(std::time::Instant::now());
 
-        if enc.backend().uses_sw_frames() {
-            let planes = enc.begin_sw_frame()?;
-            cap.read_nv12(planes)?;
-        } else {
-            let (tex, sub) = enc.begin_hw_frame()?;
-            cap.copy_nv12_to(&tex, sub);
+        let taken_us = clock::now_us();
+        if acquired.is_some() {
+            timing.capture_us += taken_us.saturating_sub(ts);
+            timing.frames += 1;
         }
-        if let Err(e) = enc.submit(ts, force) {
+        load_frame(enc, cap)?;
+        if let Err(e) = submit_frame(enc, cap, ts, force) {
             // A rejected frame (e.g. QSV dropping an IDR that overflows its HRD buffer) must not
             // end the session: that detaches the virtual monitor and resets the display layout.
             // A fresh encoder starts with an IDR, which is what the client is waiting for anyway.
@@ -277,18 +377,7 @@ fn stream(
                 shared.pool.put(data);
                 continue;
             }
-            // Cooldown: back-to-back IDRs on a slow link would only make the backlog worse.
-            if !key
-                && shared.video_queued.load(Ordering::Acquire) >= MAX_VIDEO_BACKLOG
-                && last_backlog_idr.is_none_or(|t| t.elapsed() >= BACKLOG_IDR_COOLDOWN)
-            {
-                last_backlog_idr = Some(std::time::Instant::now());
-                log::debug!("video birikmesi (≥{MAX_VIDEO_BACKLOG} kare); P-kare atlandı, IDR isteniyor");
-                wait_for_idr = true;
-                shared.force_keyframe.store(true, Ordering::Release);
-                shared.pool.put(data);
-                continue;
-            }
+            timing.encode_us += clock::now_us().saturating_sub(taken_us);
             stats.1 += 1;
             stats.2 += data.len();
             gui_stats.1 += 1;

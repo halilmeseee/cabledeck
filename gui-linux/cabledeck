@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""CableDeck control panel for Linux (GTK 4). Runs `cabledeck-host --gui` as a child process and shows
+its status lines (`@cd {json}`, see host-windows/crates/cabledeck-host/src/status.rs).
+
+  cabledeck              open the panel
+  cabledeck --install    add it to the application menu (--uninstall removes it)
+"""
+
+import json
+import os
+import platform
+import pwd
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from collections import deque
+from pathlib import Path
+
+# A few labels that change once a second: drawing them on the CPU costs nothing and, unlike GTK's
+# default renderer, never wakes a sleeping NVIDIA GPU.
+os.environ.setdefault("GSK_RENDERER", "cairo")
+
+import gi
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import report
+
+APP_ID = "com.halil.cabledeck"
+REPO = "https://github.com/halilmeseee/cabledeck"
+CONFIG = Path(GLib.get_user_config_dir()) / "cabledeck" / "gui.json"
+LOG = Path(GLib.get_user_state_dir()) / "cabledeck" / "cabledeck-host.log"
+MENU_ENTRY = Path(GLib.get_user_data_dir()) / "applications" / f"{APP_ID}.desktop"
+KWIN_ENTRY = Path(GLib.get_user_data_dir()) / "applications" / "com.halil.cabledeck.host.desktop"
+ICON = HERE.parent / "assets" / "icon" / "cabledeck-1024.png"
+
+ENCODERS = ["auto", "vaapi", "nvenc", "x264"]
+RESOLUTIONS = ["", "2800x1752", "2560x1600", "1920x1200"]
+LANGUAGES = ["tr", "en"]
+DEFAULTS = {"encoder": "auto", "resolution": "", "audio": True, "pen": True, "touch": True, "keyboard": True, "language": "tr"}
+
+TEXT = {
+    "none": ("Cihaz bağlı değil", "No device connected"),
+    "android": ("Android cihaz", "Android device"),
+    "offline": ("Bağlı değil", "Not connected"),
+    "connecting": ("Bağlanıyor…", "Connecting…"),
+    "connected": ("Bağlı", "Connected"),
+    "start": ("Paylaşımı Başlat", "Start Sharing"),
+    "stop": ("Paylaşımı Durdur", "Stop Sharing"),
+    "idle": ("Hazır • Başlatmak için düğmeye basın", "Ready • Press the button to start"),
+    "idle.usb": ("USB kablosu bağlı • Yayına hazır", "USB cable connected • Ready to stream"),
+    "idle.unauthorized": ("Tablette USB hata ayıklama iznini onaylayın", "Allow USB debugging on the tablet"),
+    "idle.nothing": ("Cihaz bekleniyor • USB kablosunu takın", "Waiting for the device • Plug in the USB cable"),
+    "starting": ("Başlatılıyor…", "Starting…"),
+    "waiting": ("Cihaz bekleniyor • USB kablosunu takın", "Waiting for the device • Plug in the USB cable"),
+    "link": ("USB kablosu bağlı • CableDeck uygulaması bekleniyor", "USB cable connected • Waiting for the CableDeck app"),
+    "live": ("USB kablosu bağlı • Yayında", "USB cable connected • Streaming"),
+    "reconnecting": ("Bağlantı koptu • Yeniden bağlanılıyor…", "Connection lost • Reconnecting…"),
+    "applying": ("Ayarlar uygulanıyor…", "Applying settings…"),
+    "stopping": ("Durduruluyor…", "Stopping…"),
+    "no_host": ("cabledeck-host bulunamadı. Derleyin: cd host-windows && cargo build --release",
+                "cabledeck-host not found. Build it: cd host-windows && cargo build --release"),
+    "exited": ("Yayın motoru kapandı (kod {}) {}", "Streaming engine exited (code {}) {}"),
+    "fps": ("FPS", "FPS"),
+    "latency": ("Gecikme", "Latency"),
+    "latency.tip": ("Yakalamadan tablette çözülmüş görüntüye kadar geçen süre (tabletin ölçümü)",
+                    "From capture to the decoded image on the tablet, as measured by the tablet"),
+    "rate": ("Mbit/s", "Mbit/s"),
+    "encoder": ("Kodlayıcı", "Encoder"),
+    "encoder.auto": ("Otomatik (önce Intel)", "Automatic (Intel first)"),
+    "encoder.vaapi": ("Intel iGPU (VA-API)", "Intel iGPU (VA-API)"),
+    "encoder.nvenc": ("NVIDIA (NVENC)", "NVIDIA (NVENC)"),
+    "encoder.x264": ("İşlemci (x264)", "Processor (x264)"),
+    "resolution": ("Çözünürlük", "Resolution"),
+    "resolution.auto": ("Tabletin kendi çözünürlüğü", "The tablet's own"),
+    "audio": ("Ses aktarımı", "Audio forwarding"),
+    "pen": ("S-Pen", "S-Pen"),
+    "touch": ("Dokunmatik", "Touch"),
+    "keyboard": ("Tabletin fare ve klavyesi", "Mouse and keyboard of the tablet"),
+    "language": ("Dil", "Language"),
+    "github": ("GitHub Deposu", "GitHub Repository"),
+    "report": ("Sorun Bildir", "Report an Issue"),
+    "report.busy": ("Teşhis raporu hazırlanıyor…", "Preparing the diagnostic report…"),
+    "report.done": ("Rapor panoya kopyalandı ve GitHub sayfası açıldı; orada Ctrl+V ile yapıştırın.\nYedek: {}",
+                    "The report is on the clipboard and the GitHub page is open; paste it there with Ctrl+V.\nBackup: {}"),
+    "report.failed": ("Teşhis raporu oluşturulamadı: {}", "Could not create the report: {}"),
+}
+
+CSS = """
+window, headerbar { background: #0F172A; color: #F1F5F9; }
+headerbar { box-shadow: none; border-bottom: 1px solid #1E293B; }
+.card { background: #1E293B; border-radius: 12px; padding: 16px; }
+.device { font-size: 1.35em; font-weight: 600; }
+.muted { color: #94A3B8; }
+.error { color: #F87171; }
+.value { font-size: 1.6em; font-weight: 700; }
+.dot { min-width: 10px; min-height: 10px; border-radius: 5px; background: #475569; }
+.dot.busy { background: #F59E0B; }
+.dot.ok { background: #22C55E; }
+.pill { border-radius: 10px; padding: 2px 10px; font-size: .85em; border: 1px solid #334155; }
+.pill.intel { background: alpha(#3B82F6, .2); border-color: #3B82F6; }
+.pill.nvidia { background: alpha(#76B900, .2); border-color: #76B900; }
+.pill.amd { background: alpha(#EF4444, .2); border-color: #EF4444; }
+button.share { background: #2563EB; color: white; border: none; border-radius: 10px; padding: 12px; font-weight: 600; }
+button.share:hover { background: #1D4ED8; }
+button.share:disabled { background: #1E3A8A; color: #94A3B8; }
+button.share.stop { background: #334155; }
+button.share.stop:hover { background: #475569; }
+switch:checked { background: #2563EB; }
+"""
+
+
+def host_path():
+    for p in (os.environ.get("CABLEDECK_HOST_EXE"), HERE / "cabledeck-host",
+              HERE.parent / "host-windows" / "target" / "release" / "cabledeck-host"):
+        if p and os.access(p, os.X_OK):
+            return Path(p).resolve()
+    found = shutil.which("cabledeck-host")
+    return Path(found).resolve() if found else None
+
+
+def run_host(*args, timeout=20):
+    done = subprocess.run([str(host_path()), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    return (done.stdout + done.stderr).strip()
+
+
+def adb_devices():
+    try:
+        out = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [l.split("\t") for l in out.splitlines()[1:] if "\t" in l]
+
+
+class Host:
+    """The child process. Callbacks run on the main loop."""
+
+    def __init__(self, on_event, on_exit):
+        self.on_event, self.on_exit = on_event, on_exit
+        self.process = None
+
+    def start(self, args):
+        exe = host_path()
+        if not KWIN_ENTRY.is_file() or str(exe) not in KWIN_ENTRY.read_text(errors="replace"):
+            run_host("setup")  # KWin allows screen casts per program path
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        log = open(LOG, "w", encoding="utf-8", buffering=1)
+        # When this program ends for any reason, the pipe closes and the host ends too.
+        p = subprocess.Popen([str(exe), "--gui", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        self.process = p
+        threading.Thread(target=self._read, args=(p, log), daemon=True).start()
+
+    def _read(self, p, log):
+        last = deque([""], 1)
+        with log:
+            for line in p.stdout:
+                if line.startswith("@cd "):
+                    GLib.idle_add(self._event, p, json.loads(line[4:]))
+                    continue
+                log.write(line)
+                if " ERROR " in line:
+                    last.append(line.partition("] ")[2].strip())
+        GLib.idle_add(self._exited, p, p.wait(), last[0])
+
+    def _event(self, p, event):
+        if p is self.process:
+            self.on_event(event)
+
+    def _exited(self, p, code, last):
+        if p is self.process:
+            self.process = None
+            self.on_exit(code, last)
+
+    def stop(self):
+        """Blocking; the exit is expected and not reported."""
+        p, self.process = self.process, None
+        if not p:
+            return
+        try:
+            p.stdin.write("stop\n")
+            p.stdin.close()
+        except OSError:
+            pass
+        try:
+            p.wait(4)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+
+class Panel(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="CableDeck", default_width=440, default_height=690, icon_name=APP_ID)
+        self.config = dict(DEFAULTS)
+        try:
+            saved = json.loads(CONFIG.read_text())
+            self.config.update({k: v for k, v in saved.items() if type(v) is type(DEFAULTS.get(k))})
+        except (OSError, ValueError, AttributeError):
+            pass
+        for key, valid in (("encoder", ENCODERS), ("resolution", RESOLUTIONS), ("language", LANGUAGES)):
+            if self.config[key] not in valid:
+                self.config[key] = DEFAULTS[key]
+        self.host = Host(self.on_event, self.on_exit)
+        self.version = ""
+        self.state = "idle"  # idle | starting | waiting | link | live | reconnecting | applying | stopping
+        self.usb = "idle"
+        self.session = {}
+        self.message = None
+        self.error = False
+        self.restart_timer = 0
+        self.probing = False
+        self.loading = True
+        self.texts = []
+        self.build()
+        self.apply_texts()
+        self.loading = False
+        self.connect("close-request", self.on_close)
+        # The cable may have been plugged in meanwhile: look again when the window gets the focus.
+        self.connect("notify::is-active", lambda *_: self.is_active() and self.probe())
+        self.probe()
+
+    def t(self, key):
+        return TEXT[key][LANGUAGES.index(self.config["language"])]
+
+    # ---- Layout ----
+
+    def label(self, key=None, *classes, **props):
+        w = Gtk.Label(xalign=0, css_classes=list(classes), **props)
+        if key:
+            self.texts.append(lambda: w.set_label(self.t(key)))
+        return w
+
+    def card(self, parent, spacing=12):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing, css_classes=["card"])
+        parent.append(box)
+        return box
+
+    def row(self, card, key, widget):
+        box = Gtk.Box(spacing=12)
+        box.append(self.label(key, hexpand=True, wrap=True))
+        widget.set_valign(Gtk.Align.CENTER)
+        box.append(widget)
+        card.append(box)
+
+    def choice(self, card, key, values, names):
+        w = Gtk.DropDown(model=Gtk.StringList(), width_request=210)
+
+        def fill():
+            loading, self.loading = self.loading, True
+            w.get_model().splice(0, w.get_model().get_n_items(), names())
+            w.set_selected(values.index(self.config[key]))
+            self.loading = loading
+
+        self.texts.append(fill)
+        w.connect("notify::selected", lambda *_: self.changed(key, values[min(w.get_selected(), len(values) - 1)]))
+        self.row(card, key, w)
+
+    def toggle(self, card, key):
+        w = Gtk.Switch(active=self.config[key])
+        w.connect("notify::active", lambda *_: self.changed(key, w.get_active()))
+        self.row(card, key, w)
+
+    def build(self):
+        self.set_titlebar(Gtk.HeaderBar())
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_top=16, margin_bottom=16, margin_start=16, margin_end=16)
+        self.set_child(Gtk.ScrolledWindow(child=page, hscrollbar_policy=Gtk.PolicyType.NEVER))
+
+        card = self.card(page)
+        self.device = self.label(None, "device", wrap=True)
+        card.append(self.device)
+        line = Gtk.Box(spacing=8)
+        self.dot = Gtk.Box(css_classes=["dot"], valign=Gtk.Align.CENTER)
+        self.link = self.label(None, hexpand=True)
+        self.mode, self.gpu = (Gtk.Label(css_classes=["pill"], visible=False) for _ in range(2))
+        for w in (self.dot, self.link, self.mode, self.gpu):
+            line.append(w)
+        card.append(line)
+        figures = Gtk.Box(homogeneous=True)
+        self.values = {}
+        for key in ("fps", "latency", "rate"):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            self.values[key] = self.label(None, "value")
+            box.append(self.values[key])
+            box.append(self.label(key, "muted"))
+            if key == "latency":
+                self.texts.append(lambda b=box: b.set_tooltip_text(self.t("latency.tip")))
+            figures.append(box)
+        card.append(figures)
+
+        self.share = Gtk.Button(css_classes=["share"])
+        self.share.connect("clicked", lambda *_: self.toggle_sharing())
+        page.append(self.share)
+        self.status = self.label(None, "muted", wrap=True, selectable=True, can_focus=False)
+        page.append(self.status)
+
+        card = self.card(page)
+        self.choice(card, "encoder", ENCODERS, lambda: [self.t("encoder." + e) for e in ENCODERS])
+        self.choice(card, "resolution", RESOLUTIONS, lambda: [r.replace("x", " × ") or self.t("resolution.auto") for r in RESOLUTIONS])
+        for key in ("audio", "pen", "touch", "keyboard"):
+            self.toggle(card, key)
+        self.choice(card, "language", LANGUAGES, lambda: ["Türkçe", "English"])
+
+        links = Gtk.Box(spacing=10, homogeneous=True)
+        self.report_button = Gtk.Button()
+        self.report_button.connect("clicked", lambda *_: self.report_issue())
+        github = Gtk.Button()
+        github.connect("clicked", lambda *_: open_url(REPO))
+        self.texts.append(lambda: (self.report_button.set_label(self.t("report")), github.set_label(self.t("github"))))
+        links.append(self.report_button)
+        links.append(github)
+        page.append(links)
+
+    def apply_texts(self):
+        for apply in self.texts:
+            apply()
+        self.refresh()
+
+    def refresh(self):
+        s, live = self.session, self.state == "live"
+        name = s.get("tablet") or (self.t("android") if self.state == "link" or self.usb == "idle.usb" else self.t("none"))
+        self.device.set_label(name)
+        busy = self.state in ("starting", "link", "reconnecting", "applying")
+        self.link.set_label(self.t("connected" if live else "connecting" if busy else "offline"))
+        self.dot.set_css_classes(["dot", "ok" if live else "busy" if busy else "off"])
+        self.mode.set_visible(live)
+        self.gpu.set_visible(live and bool(s.get("encoder")))
+        if live:
+            self.mode.set_label(f"{s.get('width')}×{s.get('height')} @ {s.get('fps')}")
+            self.gpu.set_label(s.get("encoder") or "")
+            self.gpu.set_tooltip_text(s.get("gpu"))
+            self.gpu.set_css_classes(["pill", s.get("gpu_vendor") or ""])
+        else:
+            self.figures(None)
+        running = self.state != "idle"
+        self.share.set_label(self.t("stop" if running else "start"))
+        self.share.set_css_classes(["share", "stop"] if running else ["share"])
+        self.share.set_sensitive(self.state != "stopping")
+        self.status.set_label(self.message or self.t(self.usb if self.state == "idle" else self.state))
+        self.status.set_css_classes(["error" if self.message and self.error else "muted"])
+
+    def figures(self, event):
+        latency = event and event.get("latency_ms")
+        self.values["fps"].set_label(f"{event['fps']:.0f}" if event else "–")
+        self.values["latency"].set_label(f"{latency:.0f} ms" if latency else "–")
+        self.values["rate"].set_label(f"{event['mbps']:.1f}" if event else "–")
+
+    def say(self, message, error=False):
+        self.message, self.error = message, error
+        self.refresh()
+
+    # ---- Sharing ----
+
+    def host_args(self):
+        c = self.config
+        args = ["--encoder", c["encoder"]]
+        if c["resolution"]:
+            args += ["--resolution", c["resolution"]]
+        return args + ["--no-" + k for k in ("audio", "pen", "touch", "keyboard") if not c[k]]
+
+    def toggle_sharing(self):
+        self.message = None
+        if self.state == "idle":
+            self.start("starting")
+        else:
+            self.set_state("stopping")
+            self.in_background(self.host.stop, lambda _: self.set_state("idle"))
+
+    def start(self, state):
+        if not host_path():
+            self.state = "idle"
+            self.say(self.t("no_host"), True)
+            return
+        self.set_state(state)
+
+        def go():
+            self.host.stop()
+            self.host.start(self.host_args())
+
+        self.in_background(go, lambda e: e and self.on_exit(-1, str(e)))
+
+    def in_background(self, work, done):
+        def run():
+            result = None
+            try:
+                work()
+            except Exception as e:
+                result = e
+            GLib.idle_add(lambda: done(result) and False)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def set_state(self, state):
+        self.state = state
+        if state != "live":
+            self.session = {}
+        self.refresh()
+        if state == "idle":
+            self.probe()
+
+    def on_event(self, e):
+        if self.state in ("idle", "stopping"):
+            return
+        kind = e.get("ev")
+        if kind == "fps":
+            if self.state == "live":
+                self.figures(e)
+        elif kind == "session":
+            self.session, self.state = e, "live"
+            self.say(None)
+        elif kind == "encoder":
+            self.session.update(e)
+            self.refresh()
+        elif kind == "state":
+            if e["state"] == "waiting" or self.state != "reconnecting":
+                self.set_state(e["state"])
+        elif kind == "ended":
+            self.set_state("reconnecting")
+        elif kind == "error":
+            self.set_state("reconnecting")
+            self.say(e.get("message"), True)
+
+    def on_exit(self, code, last):
+        self.set_state("idle")
+        self.say(self.t("exited").format(code, "\n" + last if last else ""), True)
+
+    def changed(self, key, value):
+        if self.loading or self.config[key] == value:
+            return
+        self.config[key] = value
+        try:
+            CONFIG.parent.mkdir(parents=True, exist_ok=True)
+            CONFIG.write_text(json.dumps(self.config, indent=2))
+        except OSError as e:
+            self.say(str(e), True)
+        if key == "language":
+            # Not while the drop-down is still reporting the selection we are about to refill.
+            GLib.idle_add(self.apply_texts)
+        elif self.state not in ("idle", "stopping"):
+            if self.restart_timer:
+                GLib.source_remove(self.restart_timer)
+            self.restart_timer = GLib.timeout_add(700, self.restart)
+
+    def restart(self):
+        self.restart_timer = 0
+        if self.state not in ("idle", "stopping"):
+            self.message = None
+            self.start("applying")
+        return GLib.SOURCE_REMOVE
+
+    def probe(self):
+        """Is a tablet on the cable? Only while idle; the running host reports it itself."""
+        if self.state != "idle" or self.probing:
+            return
+        self.probing = True
+        found = []
+
+        def done(_):
+            self.probing = False
+            states = [s for _, s in found]
+            self.usb = "idle.usb" if "device" in states else "idle.unauthorized" if states else "idle.nothing"
+            self.refresh()
+
+        self.in_background(lambda: found.extend(adb_devices()), done)
+
+    # ---- Report ----
+
+    def report_issue(self):
+        self.report_button.set_sensitive(False)
+        self.say(self.t("report.busy"))
+        result = {}
+
+        def work():
+            diag = run_host("diag") if host_path() else self.t("no_host")
+            log = "\n".join(LOG.read_text(errors="replace").splitlines()[-report.LOG_LINES:]) if LOG.is_file() else "-"
+            version = run_host("--version").split()[-1] if host_path() else "?"
+            os_name = platform.freedesktop_os_release().get("PRETTY_NAME", "Linux")
+            system = f"{os_name}, {platform.release()}, {os.environ.get('XDG_CURRENT_DESKTOP', '?')} ({os.environ.get('XDG_SESSION_TYPE', '?')})"
+            user = pwd.getpwuid(os.getuid())
+            who = (user.pw_name, socket.gethostname(), user.pw_gecos.split(",")[0].split(), [s for s, _ in adb_devices()])
+            diag, log = report.mask(diag, *who), report.mask(log, *who)
+            text = report.build(version, system, diag, log)
+            lines = report.summary(diag)
+            folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DESKTOP) or str(Path.home())
+            path = Path(folder) / "cabledeck-teshis.md"
+            path.write_text(text)
+            result.update(text=text, path=path, url=report.issue_url(report.title(version, lines), version, system, lines))
+
+        def done(error):
+            self.report_button.set_sensitive(True)
+            if error:
+                self.say(self.t("report.failed").format(error), True)
+                return
+            self.get_clipboard().set_content(Gdk.ContentProvider.new_for_value(result["text"]))
+            open_url(result["url"])
+            self.say(self.t("report.done").format(result["path"]))
+
+        self.in_background(work, done)
+
+    def on_close(self, *_):
+        self.set_visible(False)
+        self.host.stop()
+        return False
+
+
+def open_url(url):
+    subprocess.Popen(["xdg-open", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def menu_entry(install):
+    if install:
+        script = str(HERE / Path(__file__).name).replace("\\", "\\\\\\\\").replace('"', '\\\\"').replace("$", "\\\\$").replace("`", "\\\\`").replace("%", "%%")
+        MENU_ENTRY.parent.mkdir(parents=True, exist_ok=True)
+        MENU_ENTRY.write_text(
+            f'[Desktop Entry]\nType=Application\nName=CableDeck\nComment=Android tablet as a USB display\n'
+            f'Comment[tr]=Android tableti USB ekran olarak kullan\nExec="{script}"\nIcon={ICON}\nCategories=Utility;\n')
+        print(MENU_ENTRY)
+    else:
+        MENU_ENTRY.unlink(missing_ok=True)
+    if shutil.which("kbuildsycoca6"):
+        subprocess.run(["kbuildsycoca6"], capture_output=True)
+
+
+def main():
+    if sys.argv[1:] in (["--install"], ["--uninstall"]):
+        return menu_entry(sys.argv[1] == "--install")
+    if sys.argv[1:]:
+        sys.exit(__doc__.strip())
+    app = Gtk.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def activate(app):
+        window = app.get_active_window()
+        if not window:
+            css = Gtk.CssProvider()
+            css.load_from_data(CSS.encode(), -1)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            settings = Gtk.Settings.get_default()
+            if settings.find_property("gtk-interface-color-scheme"):  # GTK 4.20
+                settings.set_property("gtk-interface-color-scheme", Gtk.InterfaceColorScheme.DARK)
+            else:
+                settings.set_property("gtk-application-prefer-dark-theme", True)
+            window = Panel(app)
+        window.present()
+
+    app.connect("activate", activate)
+    for sig in (2, 15):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (app.get_active_window() and app.get_active_window().close(), app.quit()) and False)
+    app.run(None)
+
+
+if __name__ == "__main__":
+    main()

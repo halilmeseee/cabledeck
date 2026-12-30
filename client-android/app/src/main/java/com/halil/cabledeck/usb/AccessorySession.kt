@@ -2,7 +2,6 @@ package com.halil.cabledeck.usb
 
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
-import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -20,21 +19,20 @@ import com.halil.cabledeck.protocol.ProtocolException
 import com.halil.cabledeck.protocol.VideoConfig
 import org.json.JSONException
 import java.io.EOFException
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Direct AOA2 (Android Open Accessory v2) USB Bulk transport.
+ * One connection to a host, over USB in accessory mode (AOA2: [UsbManager.openAccessory]) or through
+ * adb ([AdbListener]); the protocol is the same on both ([SessionPipe]).
  *
- * Opens a [UsbAccessory] via [UsbManager.openAccessory], reads through a 64 KiB [AccessoryInputStream]
- * (whole-buffer kernel reads, no FIONREAD: f_accessory-safe), writes
- * binary `0x03` CONTROL and `0x04` INPUT packets directly to [FileOutputStream], and feeds
- * pooled zero-copy [java.nio.ByteBuffer]s to hardware HEVC + low-latency Opus decoders.
+ * Writes binary `0x03` CONTROL and `0x04` INPUT packets straight to the pipe and feeds pooled
+ * zero-copy [java.nio.ByteBuffer]s to the hardware HEVC / H.264 and low-latency Opus decoders.
  */
 class AccessorySession(
     private val helloProvider: () -> ControlMessage.Hello,
@@ -69,7 +67,14 @@ class AccessorySession(
     }
 
     @Volatile private var activeAccessory: UsbAccessory? = null
-    @Volatile private var activePfd: ParcelFileDescriptor? = null
+    @Volatile private var activePipe: SessionPipe? = null
+    /** The handshake with the host is done. Guarded by [sessionLock]. */
+    private var established = false
+    /** When the last packet of the running session arrived. */
+    private val lastRxElapsedMs = AtomicLong(0L)
+
+    /** INPUT kinds the host takes beyond pen and touch (`config.input`). */
+    @Volatile private var hostInput: Set<String> = emptySet()
     @Volatile private var activeOutput: OutputStream? = null
     @Volatile private var rxThread: Thread? = null
     private val sessionAlive = AtomicBoolean(false)
@@ -83,10 +88,13 @@ class AccessorySession(
     private val lastKeyframeRequestMs = AtomicLong(0L)
 
     val isConnected: Boolean
-        get() = sessionAlive.get() && activePfd != null
+        get() = sessionAlive.get() && activePipe != null
+
+    val acceptsMouse: Boolean get() = isConnected && "mouse" in hostInput
+    val acceptsKeyboard: Boolean get() = isConnected && "keyboard" in hostInput
 
     fun isSameActiveAccessory(accessory: UsbAccessory): Boolean =
-        sessionAlive.get() && activeAccessory == accessory
+        sessionAlive.get() && isSameAccessory(activeAccessory, accessory)
 
     /**
      * Opens [accessory] and starts the background AOA2 bulk I/O session.
@@ -112,16 +120,34 @@ class AccessorySession(
             }
 
             activeAccessory = accessory
-            activePfd = pfd
-            sessionAlive.set(true)
-
-            val thread = Thread({ runUsbSession(pfd) }, "CableDeck-UsbRx").apply {
-                start()
-            }
-            rxThread = thread
+            startLocked(AccessoryPipe(pfd))
             Log.i(TAG, "Opened AOA2 accessory: ${accessory.manufacturer}/${accessory.model} v${accessory.version}")
             return true
         }
+    }
+
+    /**
+     * Runs a session on a stream a host opened through adb. It replaces an earlier adb session (that
+     * host is gone), but never a running one over the accessory.
+     */
+    fun open(pipe: SocketPipe): Boolean {
+        synchronized(sessionLock) {
+            // A tablet left in accessory mode keeps that pipe although no host is behind it (any more).
+            if (sessionAlive.get() && activeAccessory != null && established && silenceMs() < HOST_ALIVE_MS) {
+                pipe.close()
+                return false
+            }
+            closeLocked(notifyWaiting = false)
+            startLocked(pipe)
+            Log.i(TAG, "Host connected through adb")
+            return true
+        }
+    }
+
+    private fun startLocked(pipe: SessionPipe) {
+        activePipe = pipe
+        sessionAlive.set(true)
+        rxThread = Thread({ runSession(pipe) }, "CableDeck-UsbRx").apply { start() }
     }
 
     fun close() {
@@ -132,11 +158,12 @@ class AccessorySession(
 
     private fun closeLocked(notifyWaiting: Boolean) {
         sessionAlive.set(false)
+        established = false
         activeOutput = null
         activeAccessory = null
-        val pfd = activePfd
-        activePfd = null
-        closeQuietly(pfd)
+        activePipe?.close()
+        activePipe = null
+        hostInput = emptySet()
 
         val t = rxThread
         rxThread = null
@@ -196,7 +223,7 @@ class AccessorySession(
     }
 
     /**
-     * Writes an `INPUT` (`0x04`) S-Pen or Multi-Touch payload directly onto the AOA2 [FileOutputStream]
+     * Writes an `INPUT` (`0x04`) S-Pen or Multi-Touch payload directly onto the pipe
      * on the dedicated single-threaded TX worker so ordering is preserved and UI never blocks.
      */
     fun sendInputPacket(payload: ByteArray, timestampUs: Long) {
@@ -216,71 +243,60 @@ class AccessorySession(
                     )
                 }
             } catch (e: IOException) {
-                Log.w(TAG, "AOA2 INPUT write failed: ${e.message}")
+                Log.w(TAG, "INPUT write failed: ${e.message}")
             }
         }
     }
 
-    private fun runUsbSession(pfd: ParcelFileDescriptor) {
+    private fun runSession(pipe: SessionPipe) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
         val localAlive = AtomicBoolean(true)
         var pingThread: Thread? = null
-        var handshakeWatchdog: Thread? = null
+        var watchdog: Thread? = null
         val handshakeCompleted = AtomicBoolean(false)
+        lastRxElapsedMs.set(SystemClock.elapsedRealtime())
         avSyncClock.reset()
 
-        val rawInput = FileInputStream(pfd.fileDescriptor)
-        val rawOutput = FileOutputStream(pfd.fileDescriptor)
-        // Every kernel read asks for the whole 64 KiB buffer and available() (FIONREAD, EINVAL on
-        // f_accessory) is never called: see AccessoryInputStream.
-        val input = AccessoryInputStream(rawInput, USB_RX_BUFFER_BYTES)
+        val input = pipe.input
+        val rawOutput = pipe.output
 
         try {
             activeOutput = rawOutput
             listener.onStateChanged(State.Handshaking)
 
-            // Guard initial handshake so a stalled host never hangs indefinitely.
-            handshakeWatchdog = Thread({
-                try {
-                    Thread.sleep(HANDSHAKE_TIMEOUT_MS)
-                    if (!handshakeCompleted.get() && localAlive.get() && sessionAlive.get()) {
-                        Log.w(TAG, "AOA2 handshake timed out after ${HANDSHAKE_TIMEOUT_MS}ms")
-                        closeQuietly(pfd)
-                    }
-                } catch (_: InterruptedException) {
-                }
-            }, "CableDeck-HandshakeWatchdog").apply {
+            // A thread that never writes: when the host is gone but the cable is not, a write to the
+            // accessory blocks for good, and only closing the pipe ends it.
+            watchdog = Thread({ watch(pipe, localAlive, handshakeCompleted) }, "CableDeck-Watchdog").apply {
                 isDaemon = true
                 start()
             }
 
-            // Step 1: Send CONTROL hello over AOA2 bulk OUT immediately.
+            // Step 1: Send CONTROL hello immediately.
             val hello = helloProvider()
             sendControlLocked(rawOutput, hello)
             Log.i(
                 TAG,
-                "AOA2 HELLO sent: ${hello.device?.manufacturer} ${hello.device?.model} " +
+                "${pipe.name} HELLO sent: ${hello.device?.manufacturer} ${hello.device?.model} " +
                     "${hello.display.width}x${hello.display.height} rates=${hello.display.refreshRates}"
             )
 
             // Step 2: Wait for CONTROL config from PC host.
             val initialConfig = waitForInitialConfig(input, localAlive) ?: return
+            lastRxElapsedMs.set(SystemClock.elapsedRealtime())
             handshakeCompleted.set(true)
-            handshakeWatchdog.interrupt()
+            synchronized(sessionLock) { if (activePipe === pipe) established = true }
 
-            if (!validateAndApplyConfig(rawOutput, initialConfig, pfd)) return
-
-            val lastRxElapsedMs = AtomicLong(SystemClock.elapsedRealtime())
+            if (!validateAndApplyConfig(rawOutput, initialConfig, pipe)) return
 
             // Step 3: Start 1 Hz ping/pong keepalive & A/V clock sync loop.
             pingThread = Thread({
-                runPingLoop(pfd, rawOutput, localAlive, lastRxElapsedMs)
+                runPingLoop(pipe, rawOutput, localAlive)
             }, "CableDeck-UsbPing").apply {
                 isDaemon = true
                 start()
             }
 
-            // Step 4: Main zero-copy USB bulk packet receive loop.
+            // Step 4: Main zero-copy packet receive loop.
             val headerBuf = ByteArray(Protocol.HEADER_LEN)
             val skipScratch = ByteArray(8192)
 
@@ -330,7 +346,7 @@ class AccessorySession(
 
                     Protocol.PacketType.CONTROL -> {
                         val payload = readPayload(input, header.payloadLen)
-                        if (!handleControlMessage(rawOutput, payload, pfd)) break
+                        if (!handleControlMessage(rawOutput, payload, pipe)) break
                     }
 
                     else -> {
@@ -341,29 +357,29 @@ class AccessorySession(
                 }
             }
         } catch (e: ProtocolException) {
-            Log.e(TAG, "AOA2 protocol violation: ${e.message}")
+            Log.e(TAG, "${pipe.name} protocol violation: ${e.message}")
             listener.onStateChanged(State.Error(e.message ?: "Protocol error"))
         } catch (_: EOFException) {
-            Log.i(TAG, "AOA2 USB stream ended (EOF)")
+            Log.i(TAG, "${pipe.name} stream ended (EOF)")
         } catch (e: IOException) {
             if (sessionAlive.get() && localAlive.get()) {
-                Log.w(TAG, "AOA2 USB stream closed: ${e.message}", e)
+                Log.w(TAG, "${pipe.name} stream closed: ${e.message}", e)
             }
         } finally {
             localAlive.set(false)
-            handshakeWatchdog?.interrupt()
+            watchdog?.interrupt()
             pingThread?.interrupt()
-            try { rawInput.close() } catch (_: IOException) {}
-            try { rawOutput.close() } catch (_: IOException) {}
-            closeQuietly(pfd)
+            pipe.close()
 
             var shouldNotifyWaiting = false
             synchronized(sessionLock) {
-                if (activePfd === pfd) {
+                if (activePipe === pipe) {
                     sessionAlive.set(false)
+                    established = false
                     activeOutput = null
                     activeAccessory = null
-                    activePfd = null
+                    activePipe = null
+                    hostInput = emptySet()
                     rxThread = null
                     releaseDecoders()
                     shouldNotifyWaiting = true
@@ -373,12 +389,12 @@ class AccessorySession(
             if (shouldNotifyWaiting) {
                 listener.onStateChanged(State.WaitingForUsb)
             }
-            Log.i(TAG, "AOA2 session cleaned up")
+            Log.i(TAG, "${pipe.name} session cleaned up")
         }
     }
 
     private fun waitForInitialConfig(
-        input: AccessoryInputStream,
+        input: InputStream,
         localAlive: AtomicBoolean
     ): ControlMessage.Config? {
         val headerBuf = ByteArray(Protocol.HEADER_LEN)
@@ -411,7 +427,7 @@ class AccessorySession(
     private fun validateAndApplyConfig(
         output: OutputStream,
         config: ControlMessage.Config,
-        sessionPfd: ParcelFileDescriptor
+        sessionPipe: SessionPipe
     ): Boolean {
         if (config.version != Protocol.VERSION) {
             sendErrorBestEffort(output, ControlErrorCode.UNSUPPORTED_VERSION, "v${Protocol.VERSION} only")
@@ -424,6 +440,7 @@ class AccessorySession(
             return false
         }
 
+        hostInput = config.input
         listener.onVideoConfigured(config.video)
         listener.onStateChanged(State.WaitingForKeyframe(config.video))
 
@@ -435,7 +452,7 @@ class AccessorySession(
 
             val surface = currentSurface
             if (surface != null && surface.isValid) {
-                startVideoDecoderLocked(config.video, surface, sessionPfd)
+                startVideoDecoderLocked(config.video, surface, sessionPipe)
             }
 
             val newAudio = config.audio
@@ -460,7 +477,7 @@ class AccessorySession(
     private fun startVideoDecoderLocked(
         config: VideoConfig,
         surface: Surface,
-        sessionPfd: ParcelFileDescriptor? = activePfd
+        sessionPipe: SessionPipe? = activePipe
     ) {
         try {
             videoDecoder = VideoDecoder(
@@ -471,8 +488,8 @@ class AccessorySession(
                 onFirstFrameRendered = { listener.onStateChanged(State.Streaming(config)) },
                 onRequestKeyframe = { requestKeyframeAsync() },
                 onFatalError = {
-                    if (sessionPfd != null && activePfd === sessionPfd) {
-                        closeQuietly(sessionPfd)
+                    if (sessionPipe != null && activePipe === sessionPipe) {
+                        sessionPipe.close()
                     }
                 }
             ).apply { start() }
@@ -484,7 +501,7 @@ class AccessorySession(
     private fun handleControlMessage(
         output: OutputStream,
         payload: ByteArray,
-        sessionPfd: ParcelFileDescriptor
+        sessionPipe: SessionPipe
     ): Boolean {
         val msg = try {
             ControlMessage.fromUtf8Bytes(payload)
@@ -501,7 +518,7 @@ class AccessorySession(
                 listener.onLinkStats(rttUs, offsetUs)
                 true
             }
-            is ControlMessage.Config -> validateAndApplyConfig(output, msg, sessionPfd)
+            is ControlMessage.Config -> validateAndApplyConfig(output, msg, sessionPipe)
             is ControlMessage.Error -> {
                 listener.onStateChanged(State.Error("${msg.code}: ${msg.message}"))
                 false
@@ -509,25 +526,45 @@ class AccessorySession(
             // The host opened an accessory this session already used (it was not re-enumerated):
             // end this session; the activity reopens the accessory, which sends a new HELLO.
             is ControlMessage.HelloRequest -> {
-                Log.i(TAG, "Host requested a new HELLO; restarting the AOA2 session")
+                Log.i(TAG, "Host requested a new HELLO; restarting the session")
                 false
             }
             else -> true
         }
     }
 
+    /** Ends a session whose host does not answer: no `config`, or later no packet at all (pongs come at 1 Hz). */
+    private fun watch(pipe: SessionPipe, localAlive: AtomicBoolean, handshakeCompleted: AtomicBoolean) {
+        while (localAlive.get()) {
+            val limitMs = if (handshakeCompleted.get()) PEER_SILENCE_TIMEOUT_MS else HANDSHAKE_TIMEOUT_MS
+            val silenceMs = silenceMs()
+            if (silenceMs > limitMs) {
+                Log.w(TAG, "${pipe.name} peer silent for ${silenceMs}ms; closing session")
+                pipe.close()
+                return
+            }
+            try {
+                Thread.sleep(WATCH_INTERVAL_MS)
+            } catch (_: InterruptedException) {
+                return
+            }
+        }
+    }
+
+    private fun silenceMs() = SystemClock.elapsedRealtime() - lastRxElapsedMs.get()
+
     private fun runPingLoop(
-        pfd: ParcelFileDescriptor,
+        pipe: SessionPipe,
         output: OutputStream,
-        localAlive: AtomicBoolean,
-        lastRxElapsedMs: AtomicLong
+        localAlive: AtomicBoolean
     ) {
         var seq = 0L
+        var latencyUs: Long? = null
         while (sessionAlive.get() && localAlive.get()) {
             try {
-                sendControlLocked(output, ControlMessage.Ping(seq = ++seq, clientTimeUs = nowMonotonicUs()))
+                sendControlLocked(output, ControlMessage.Ping(++seq, nowMonotonicUs(), latencyUs))
             } catch (_: IOException) {
-                if (localAlive.get()) closeQuietly(pfd)
+                if (localAlive.get()) pipe.close()
                 break
             }
 
@@ -537,13 +574,28 @@ class AccessorySession(
                 break
             }
 
-            val silenceMs = SystemClock.elapsedRealtime() - lastRxElapsedMs.get()
-            if (silenceMs > PEER_SILENCE_TIMEOUT_MS) {
-                Log.w(TAG, "AOA2 peer silent for ${silenceMs}ms; closing session")
-                closeQuietly(pfd)
-                break
-            }
+            if (seq % STATS_PINGS == 0L) latencyUs = logStats()
         }
+    }
+
+    /** Latency from capture on the host to the decoded image here, without the display's own delay;
+     *  null when nothing was decoded. */
+    private fun logStats(): Long? {
+        val w = avSyncClock.takeVideoWindow()
+        if (w.frames == 0) return null
+        Log.i(
+            TAG,
+            String.format(
+                Locale.US,
+                "Stats: %.1f fps, capture to decoded %.1f ms avg / %.1f ms max, RTT %.1f ms, A/V %+.1f ms",
+                w.frames * 1_000.0 / (STATS_PINGS * PING_INTERVAL_MS),
+                w.averageUs / 1_000.0,
+                w.maxUs / 1_000.0,
+                avSyncClock.rttUs / 1_000.0,
+                avSyncClock.lastSkewUs / 1_000.0
+            )
+        )
+        return w.averageUs.toLong()
     }
 
     private fun requestKeyframeAsync() {
@@ -595,7 +647,7 @@ class AccessorySession(
         }
     }
 
-    private fun readPayload(input: AccessoryInputStream, length: Int): ByteArray {
+    private fun readPayload(input: InputStream, length: Int): ByteArray {
         if (length == 0) return ByteArray(0)
         val buf = ByteArray(length)
         PacketIo.readExact(input, buf, 0, length)
@@ -604,21 +656,27 @@ class AccessorySession(
 
     private fun nowMonotonicUs(): Long = SystemClock.elapsedRealtimeNanos() / 1_000L
 
-    private fun closeQuietly(pfd: ParcelFileDescriptor?) {
-        try { pfd?.close() } catch (_: IOException) {}
-    }
-
     companion object {
         private const val TAG = "CableDeckAoa2"
         const val ACCESSORY_MANUFACTURER = "CableDeck"
         const val ACCESSORY_MODEL = "CableDeck"
         const val ACCESSORY_VERSION = "1.1.0"
 
-        private const val USB_RX_BUFFER_BYTES = 64 * 1024
         private const val HANDSHAKE_TIMEOUT_MS = 10_000L
         private const val PING_INTERVAL_MS = 1_000L
-        private const val PEER_SILENCE_TIMEOUT_MS = 12_000L
+        private const val STATS_PINGS = 5L
+        private const val PEER_SILENCE_TIMEOUT_MS = 6_000L
+        private const val HOST_ALIVE_MS = 2_500L
+        private const val WATCH_INTERVAL_MS = 500L
         private const val KEYFRAME_REQUEST_MIN_INTERVAL_MS = 200L
+
+        /**
+         * [UsbAccessory.equals] also compares the serial number, and reading that throws a
+         * SecurityException until the user has allowed the accessory.
+         */
+        fun isSameAccessory(a: UsbAccessory?, b: UsbAccessory?): Boolean =
+            a === b || (a != null && b != null && a.manufacturer == b.manufacturer && a.model == b.model &&
+                a.description == b.description && a.version == b.version && a.uri == b.uri)
 
         fun isCableDeckAccessory(accessory: UsbAccessory?): Boolean {
             if (accessory == null) return false

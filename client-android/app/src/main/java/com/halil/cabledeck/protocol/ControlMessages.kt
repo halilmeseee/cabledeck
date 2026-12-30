@@ -24,12 +24,16 @@ sealed class ControlMessage {
     data class Config(
         val version: Int,
         val video: VideoConfig,
-        val audio: AudioConfig?
+        val audio: AudioConfig?,
+        /** INPUT kinds the host takes beyond pen and touch: `mouse`, `keyboard`. */
+        val input: Set<String> = emptySet()
     ) : ControlMessage()
 
     data class Ping(
         val seq: Long,
-        val clientTimeUs: Long
+        val clientTimeUs: Long,
+        /** Capture to decoded image, average of the last statistics window. */
+        val latencyUs: Long? = null
     ) : ControlMessage()
 
     data class Pong(
@@ -108,12 +112,16 @@ sealed class ControlMessage {
             } else {
                 put("audio", JSONObject.NULL)
             }
+            if (input.isNotEmpty()) {
+                put("input", JSONArray().apply { input.forEach { put(it) } })
+            }
         }
 
         is Ping -> JSONObject().apply {
             put("type", "ping")
             put("seq", seq)
             put("client_time_us", clientTimeUs)
+            latencyUs?.let { put("latency_us", it) }
         }
 
         is Pong -> JSONObject().apply {
@@ -221,13 +229,17 @@ sealed class ControlMessage {
                     Config(
                         version = obj.getInt("version"),
                         video = video,
-                        audio = audio
+                        audio = audio,
+                        input = obj.optJSONArray("input")
+                            ?.let { a -> (0 until a.length()).mapTo(mutableSetOf()) { a.optString(it) } }
+                            ?: emptySet()
                     )
                 }
 
                 "ping" -> Ping(
                     seq = obj.getLong("seq"),
-                    clientTimeUs = obj.getLong("client_time_us")
+                    clientTimeUs = obj.getLong("client_time_us"),
+                    latencyUs = if (obj.has("latency_us")) obj.getLong("latency_us") else null
                 )
 
                 "pong" -> Pong(

@@ -8,18 +8,27 @@
  *   - QSV  : hevc_qsv, zero-copy. The QSV frame pool lives on the *same*
  *            ID3D11Device (Intel iGPU) as the capture; each frame is mapped
  *            to its D3D11 texture and the caller copies NV12 into it.
- *   - NVENC: hevc_nvenc fed with system-memory NV12 frames. No D3D11 device
- *            is ever created on the NVIDIA GPU by us.
+ *   - NVENC: hevc_nvenc. Captured on the NVIDIA GPU: D3D11 textures on the capture
+ *            device (zero-copy). Captured elsewhere (Optimus): system-memory NV12
+ *            frames, and no D3D11 device is created on the NVIDIA GPU by us.
  *   - AMF  : hevc_amf (AMD), system-memory NV12 frames.
  *   - x264 : libx264 (H.264, software), system-memory NV12 frames. Last resort
  *            when no hardware HEVC encoder works; the client must accept h264.
+ *   Linux (ud_venc_submit_image: an NV12 or packed 32-bit RGB image in system memory):
+ *   - NVENC: h264_nvenc / hevc_nvenc take either as it is (the GPU converts RGB to 4:2:0),
+ *            so the captured buffer is uploaded without a copy or conversion on the CPU.
+ *   - VAAPI: hevc_vaapi / h264_vaapi (Intel / AMD). The capture draws straight into the encoder's
+ *            surfaces (ud_venc_surfaces); images in system memory are uploaded, RGB after libswscale.
+ *   - x264 : NV12; RGB through libswscale.
  * Audio:
  *   - libopus, 48 kHz, float interleaved, low-delay.
  */
+#ifdef _WIN32
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
+#endif
 
 #include <stdint.h>
 #include <stdio.h>
@@ -30,14 +39,40 @@
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
+#ifdef _WIN32
 #include <libavutil/hwcontext_d3d11va.h>
+#endif
 #include <libavutil/log.h>
 #include <libavutil/opt.h>
+#ifndef _WIN32
+#include <libavutil/hwcontext_drm.h>
+#include <libswscale/swscale.h>
+#include "ud_awake.h"
+#include "ud_surface.h"
+#endif
 
 #define UD_BACKEND_QSV 0
 #define UD_BACKEND_NVENC 1
 #define UD_BACKEND_AMF 2
 #define UD_BACKEND_X264 3
+#define UD_BACKEND_NVENC_H264 4
+#define UD_BACKEND_VAAPI_H264 5
+#define UD_BACKEND_VAAPI 6
+
+/* Input pixel formats (`src_format`). */
+#define UD_FMT_NV12 0
+#define UD_FMT_BGR0 1
+#define UD_FMT_RGB0 2
+
+static int is_nvenc(int backend)
+{
+    return backend == UD_BACKEND_NVENC || backend == UD_BACKEND_NVENC_H264;
+}
+
+static int is_vaapi(int backend)
+{
+    return backend == UD_BACKEND_VAAPI || backend == UD_BACKEND_VAAPI_H264;
+}
 
 static const char *backend_name(int backend)
 {
@@ -46,10 +81,14 @@ static const char *backend_name(int backend)
     case UD_BACKEND_NVENC: return "hevc_nvenc";
     case UD_BACKEND_AMF: return "hevc_amf";
     case UD_BACKEND_X264: return "libx264";
+    case UD_BACKEND_NVENC_H264: return "h264_nvenc";
+    case UD_BACKEND_VAAPI_H264: return "h264_vaapi";
+    case UD_BACKEND_VAAPI: return "hevc_vaapi";
     default: return NULL;
     }
 }
 
+#ifdef _WIN32
 /* hwcontext_qsv.h needs the oneVPL headers, which FFmpeg's dev packages do
  * not ship. Only the stable prefix of AVQSVFramesContext is needed here. */
 typedef struct UdQsvFramesPrefix {
@@ -59,6 +98,10 @@ typedef struct UdQsvFramesPrefix {
 } UdQsvFramesPrefix;
 #define UD_MFX_MEMTYPE_VIDEO_MEMORY_DECODER_TARGET 0x0010
 #define UD_MFX_MEMTYPE_VIDEO_MEMORY_ENCODER_TARGET 0x1000
+#endif
+
+/* Pixels per second: 2800x1752 at 75 Hz. */
+#define UD_H264_TWO_PASS_MAX 370000000
 
 typedef struct UdPacket {
     const uint8_t *data;
@@ -77,6 +120,14 @@ typedef struct UdVideoEncoder {
     AVFrame *mapped; /* QSV: D3D11 view of `frame` while it is written */
     AVPacket *pkt;
     int frame_pending;
+    int src_format;       /* UD_FMT_*: what the caller feeds */
+    AVBufferRef *va_device;
+    struct SwsContext *sws;
+    AVFrame *rgb;         /* borrowed view of the caller's image */
+#ifndef _WIN32
+    UdAwake *awake;       /* NVENC */
+    AVFrame *surface[UD_SURFACES], *exported[UD_SURFACES]; /* VAAPI: ud_venc_surfaces */
+#endif
 } UdVideoEncoder;
 
 typedef struct UdAudioEncoder {
@@ -127,19 +178,29 @@ void ud_venc_close(UdVideoEncoder *e)
         return;
     av_frame_free(&e->mapped);
     av_frame_free(&e->frame);
+    av_frame_free(&e->rgb);
+#ifndef _WIN32
+    sws_free_context(&e->sws);
+    ud_awake_close(e->awake);
+    for (int i = 0; i < UD_SURFACES; i++) {
+        av_frame_free(&e->exported[i]);
+        av_frame_free(&e->surface[i]);
+    }
+#endif
     av_packet_free(&e->pkt);
     avcodec_free_context(&e->ctx);
     av_buffer_unref(&e->frames);
     av_buffer_unref(&e->qsv_device);
     av_buffer_unref(&e->d3d_device);
+    av_buffer_unref(&e->va_device);
     av_free(e);
 }
 
-static int setup_qsv_frames(UdVideoEncoder *e, ID3D11Device *device, int w, int h, char *err, int errlen)
+#ifdef _WIN32
+static int setup_d3d11_device(UdVideoEncoder *e, ID3D11Device *device, char *err, int errlen)
 {
     AVHWDeviceContext *dc;
     AVD3D11VADeviceContext *d3d;
-    AVHWFramesContext *fc;
     int ret;
 
     e->d3d_device = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
@@ -155,6 +216,40 @@ static int setup_qsv_frames(UdVideoEncoder *e, ID3D11Device *device, int w, int 
         set_err(err, errlen, "av_hwdevice_ctx_init(D3D11VA)", ret);
         return ret;
     }
+    return 0;
+}
+
+/* NVENC on the capture GPU: NV12 textures, one per frame, recycled by the pool. */
+static int setup_nvenc_d3d11_frames(UdVideoEncoder *e, ID3D11Device *device, int w, int h, char *err, int errlen)
+{
+    AVHWFramesContext *fc;
+    int ret;
+
+    if ((ret = setup_d3d11_device(e, device, err, errlen)) < 0)
+        return ret;
+    e->frames = av_hwframe_ctx_alloc(e->d3d_device);
+    if (!e->frames) {
+        set_err(err, errlen, "av_hwframe_ctx_alloc(D3D11)", AVERROR(ENOMEM));
+        return AVERROR(ENOMEM);
+    }
+    fc = (AVHWFramesContext *)e->frames->data;
+    fc->format = AV_PIX_FMT_D3D11;
+    fc->sw_format = AV_PIX_FMT_NV12;
+    fc->width = w;
+    fc->height = h;
+    ((AVD3D11VAFramesContext *)fc->hwctx)->BindFlags = D3D11_BIND_RENDER_TARGET;
+    if ((ret = av_hwframe_ctx_init(e->frames)) < 0)
+        set_err(err, errlen, "av_hwframe_ctx_init(D3D11)", ret);
+    return ret;
+}
+
+static int setup_qsv_frames(UdVideoEncoder *e, ID3D11Device *device, int w, int h, char *err, int errlen)
+{
+    AVHWFramesContext *fc;
+    int ret;
+
+    if ((ret = setup_d3d11_device(e, device, err, errlen)) < 0)
+        return ret;
     /* QSV session on the same Intel adapter/device as the capture. */
     if ((ret = av_hwdevice_ctx_create_derived(&e->qsv_device, AV_HWDEVICE_TYPE_QSV, e->d3d_device, 0)) < 0) {
         set_err(err, errlen, "derive QSV device from D3D11 (Intel driver / oneVPL runtime missing?)", ret);
@@ -180,6 +275,33 @@ static int setup_qsv_frames(UdVideoEncoder *e, ID3D11Device *device, int w, int 
     }
     return 0;
 }
+
+#else
+static int setup_vaapi_frames(UdVideoEncoder *e, const char *node, int w, int h, char *err, int errlen)
+{
+    AVHWFramesContext *fc;
+    int ret;
+
+    if ((ret = av_hwdevice_ctx_create(&e->va_device, AV_HWDEVICE_TYPE_VAAPI, node, NULL, 0)) < 0) {
+        set_err(err, errlen, "av_hwdevice_ctx_create(VAAPI)", ret);
+        return ret;
+    }
+    e->frames = av_hwframe_ctx_alloc(e->va_device);
+    if (!e->frames) {
+        set_err(err, errlen, "av_hwframe_ctx_alloc(VAAPI)", AVERROR(ENOMEM));
+        return AVERROR(ENOMEM);
+    }
+    fc = (AVHWFramesContext *)e->frames->data;
+    fc->format = AV_PIX_FMT_VAAPI;
+    fc->sw_format = AV_PIX_FMT_NV12;
+    fc->width = w;
+    fc->height = h;
+    fc->initial_pool_size = 8;
+    if ((ret = av_hwframe_ctx_init(e->frames)) < 0)
+        set_err(err, errlen, "av_hwframe_ctx_init(VAAPI)", ret);
+    return ret;
+}
+#endif
 
 static int open_codec(UdVideoEncoder *e, int w, int h, int fps, int kbps, int low_power, char *err, int errlen)
 {
@@ -217,13 +339,15 @@ static int open_codec(UdVideoEncoder *e, int w, int h, int fps, int kbps, int lo
         int64_t idr_floor = (int64_t)w * h;
         c->rc_buffer_size = (int)(vbv > idr_floor ? vbv : idr_floor);
     }
-    c->gop_size = fps * 10;                           /* IDR on demand (request_keyframe) */
+    /* The link is lossless and ordered, and the client asks for an IDR when it needs one
+     * (request_keyframe), so a periodic IDR only adds a bitrate / latency spike: once a minute. */
+    c->gop_size = fps * 60;
     c->max_b_frames = 0;                              /* PROTOCOL §3.1: no B-frames */
     c->color_range = AVCOL_RANGE_MPEG;
     c->colorspace = AVCOL_SPC_BT709;
     c->color_primaries = AVCOL_PRI_BT709;
     c->color_trc = AVCOL_TRC_BT709;
-    if (e->backend != UD_BACKEND_X264) {
+    if (strncmp(name, "hevc", 4) == 0) {
 #ifdef AV_PROFILE_HEVC_MAIN
         c->profile = AV_PROFILE_HEVC_MAIN;
 #else
@@ -257,12 +381,35 @@ static int open_codec(UdVideoEncoder *e, int w, int h, int fps, int kbps, int lo
         av_dict_set(&opts, "forced-idr", "1", 0);
         /* SPS/PPS repeated on every IDR (PROTOCOL §3.1); no scene-cut I-frames. */
         av_dict_set(&opts, "x264-params", "repeat-headers=1:scenecut=0", 0);
+    } else if (is_vaapi(e->backend)) {
+        c->pix_fmt = AV_PIX_FMT_VAAPI;
+        c->hw_frames_ctx = av_buffer_ref(e->frames);
+        av_dict_set(&opts, "async_depth", "1", 0);
+        av_dict_set(&opts, "low_power", low_power ? "1" : "0", 0);
+        /* VBR capped at the target, not CBR: that pads a still image up to the full bit rate. */
+        av_dict_set(&opts, "rc_mode", "VBR", 0);
+        /* Intel's fixed-function H.264 encoder runs every frame twice under rate control: ~85 fps at
+         * 2800x1752. With a fixed quantizer it is one pass (~155 fps). HEVC needs no such trick. */
+        if (e->backend == UD_BACKEND_VAAPI_H264 && low_power && (int64_t)w * h * fps > UD_H264_TWO_PASS_MAX) {
+            av_dict_set(&opts, "rc_mode", "CQP", 0);
+            av_dict_set(&opts, "qp", "26", 0);
+        }
     } else {
-        c->pix_fmt = AV_PIX_FMT_NV12;
+        c->pix_fmt = e->src_format == UD_FMT_BGR0   ? AV_PIX_FMT_BGR0
+                     : e->src_format == UD_FMT_RGB0 ? AV_PIX_FMT_RGB0
+                                                    : AV_PIX_FMT_NV12;
+#ifdef _WIN32
+        if (e->frames) { /* zero-copy from the capture device */
+            c->pix_fmt = AV_PIX_FMT_D3D11;
+            c->hw_frames_ctx = av_buffer_ref(e->frames);
+        }
+#endif
         av_dict_set(&opts, "preset", "p1", 0);
         av_dict_set(&opts, "tune", "ull", 0);
         av_dict_set(&opts, "zerolatency", "1", 0);
-        av_dict_set(&opts, "rc", "cbr", 0);
+        /* VBR capped at the target (rc_max_rate, same VBV). In CBR the driver fills H.264 up to the
+         * target with filler NAL units, even with cbr_padding off: 47 Mbit/s for a still image. */
+        av_dict_set(&opts, "rc", "vbr", 0);
         av_dict_set(&opts, "delay", "0", 0);
         av_dict_set(&opts, "rc-lookahead", "0", 0);
         av_dict_set(&opts, "forced-idr", "1", 0);
@@ -279,7 +426,9 @@ static int open_codec(UdVideoEncoder *e, int w, int h, int fps, int kbps, int lo
     return ret;
 }
 
-int ud_venc_open(int backend, void *d3d11_device, int w, int h, int fps, int kbps,
+/* `device`: the capture ID3D11Device (QSV), the DRM render node path (VAAPI), else unused.
+ * `src_format`: UD_FMT_*; Windows always feeds NV12. */
+int ud_venc_open(int backend, void *device, int src_format, int w, int h, int fps, int kbps,
                  UdVideoEncoder **out, char *err, int errlen)
 {
     UdVideoEncoder *e;
@@ -298,22 +447,25 @@ int ud_venc_open(int backend, void *d3d11_device, int w, int h, int fps, int kbp
         return AVERROR(ENOMEM);
     }
     e->backend = backend;
+    e->src_format = src_format;
     e->pkt = av_packet_alloc();
     e->frame = av_frame_alloc();
     e->mapped = av_frame_alloc();
-    if (!e->pkt || !e->frame || !e->mapped) {
+    e->rgb = av_frame_alloc();
+    if (!e->pkt || !e->frame || !e->mapped || !e->rgb) {
         ret = AVERROR(ENOMEM);
         set_err(err, errlen, "alloc", ret);
         goto fail;
     }
 
+#ifdef _WIN32
     if (backend == UD_BACKEND_QSV) {
-        if (!d3d11_device) {
+        if (!device) {
             ret = AVERROR(EINVAL);
             set_err(err, errlen, "QSV needs the capture ID3D11Device", ret);
             goto fail;
         }
-        if ((ret = setup_qsv_frames(e, (ID3D11Device *)d3d11_device, w, h, err, errlen)) < 0)
+        if ((ret = setup_qsv_frames(e, (ID3D11Device *)device, w, h, err, errlen)) < 0)
             goto fail;
         /* VDEnc (low_power) is the fastest path on Gen12+; fall back to VME. */
         ret = open_codec(e, w, h, fps, kbps, 1, err, errlen);
@@ -321,16 +473,40 @@ int ud_venc_open(int backend, void *d3d11_device, int w, int h, int fps, int kbp
             ret = open_codec(e, w, h, fps, kbps, 0, err, errlen);
         if (ret < 0)
             goto fail;
-    } else if (backend == UD_BACKEND_NVENC || backend == UD_BACKEND_AMF || backend == UD_BACKEND_X264) {
+    } else
+#else
+    if (is_vaapi(backend)) {
+        if ((ret = setup_vaapi_frames(e, (const char *)device, w, h, err, errlen)) < 0)
+            goto fail;
+        /* Recent Intel GPUs only have the low-power entry point, AMD only the normal one. */
+        ret = open_codec(e, w, h, fps, kbps, 1, err, errlen);
+        if (ret < 0)
+            ret = open_codec(e, w, h, fps, kbps, 0, err, errlen);
+        if (ret < 0)
+            goto fail;
+    } else
+#endif
+    if (is_nvenc(backend) || backend == UD_BACKEND_AMF || backend == UD_BACKEND_X264) {
+#ifdef _WIN32
+        if (is_nvenc(backend) && device &&
+            (ret = setup_nvenc_d3d11_frames(e, (ID3D11Device *)device, w, h, err, errlen)) < 0)
+            goto fail;
+#endif
         if ((ret = open_codec(e, w, h, fps, kbps, 0, err, errlen)) < 0)
             goto fail;
-        e->frame->format = AV_PIX_FMT_NV12;
-        e->frame->width = w;
-        e->frame->height = h;
-        if ((ret = av_frame_get_buffer(e->frame, 0)) < 0) {
-            set_err(err, errlen, "av_frame_get_buffer(NV12)", ret);
-            goto fail;
+        if (!e->frames) { /* system-memory input; zero-copy takes a pool texture per frame */
+            e->frame->format = AV_PIX_FMT_NV12;
+            e->frame->width = w;
+            e->frame->height = h;
+            if ((ret = av_frame_get_buffer(e->frame, 0)) < 0) {
+                set_err(err, errlen, "av_frame_get_buffer(NV12)", ret);
+                goto fail;
+            }
         }
+#ifndef _WIN32
+        if (is_nvenc(backend))
+            e->awake = ud_awake_open();
+#endif
     } else {
         ret = AVERROR(EINVAL);
         set_err(err, errlen, "unknown backend", ret);
@@ -344,16 +520,23 @@ fail:
     return ret;
 }
 
-/* QSV: returns the D3D11 texture + array slice backing the next input frame. */
-int ud_venc_qsv_begin_frame(UdVideoEncoder *e, void **texture, int *subresource)
+#ifdef _WIN32
+/* QSV / NVENC zero-copy: returns the D3D11 texture + array slice backing the next input frame. */
+int ud_venc_hw_begin_frame(UdVideoEncoder *e, void **texture, int *subresource)
 {
     int ret;
-    if (e->backend != UD_BACKEND_QSV)
+    if (!e->frames)
         return AVERROR(EINVAL);
     av_frame_unref(e->mapped);
     av_frame_unref(e->frame);
     if ((ret = av_hwframe_get_buffer(e->frames, e->frame, 0)) < 0)
         return ret;
+    if (e->backend != UD_BACKEND_QSV) {
+        *texture = e->frame->data[0];
+        *subresource = (int)(intptr_t)e->frame->data[1];
+        e->frame_pending = 1;
+        return 0;
+    }
     e->mapped->format = AV_PIX_FMT_D3D11;
     if ((ret = av_hwframe_map(e->mapped, e->frame, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_OVERWRITE)) < 0) {
         av_frame_unref(e->frame);
@@ -365,11 +548,137 @@ int ud_venc_qsv_begin_frame(UdVideoEncoder *e, void **texture, int *subresource)
     return 0;
 }
 
+#else
+/* VAAPI: UD_SURFACES input surfaces to draw into, for ud_venc_submit_surface. They live as long as `e`. */
+int ud_venc_surfaces(UdVideoEncoder *e, UdSurface *out)
+{
+    int ret;
+
+    if (!is_vaapi(e->backend))
+        return AVERROR(ENOSYS);
+    for (int i = 0; i < UD_SURFACES; i++) {
+        const AVDRMFrameDescriptor *d;
+        UdPlane *planes[2] = {&out[i].y, &out[i].uv};
+
+        if (!(e->surface[i] = av_frame_alloc()) || !(e->exported[i] = av_frame_alloc()))
+            return AVERROR(ENOMEM);
+        if ((ret = av_hwframe_get_buffer(e->frames, e->surface[i], 0)) < 0)
+            return ret;
+        e->surface[i]->colorspace = AVCOL_SPC_BT709;
+        e->surface[i]->color_range = AVCOL_RANGE_MPEG;
+        e->exported[i]->format = AV_PIX_FMT_DRM_PRIME;
+        if ((ret = av_hwframe_map(e->exported[i], e->surface[i], AV_HWFRAME_MAP_WRITE)) < 0)
+            return ret;
+        d = (const AVDRMFrameDescriptor *)e->exported[i]->data[0];
+        if (d->nb_layers != 2 || d->layers[0].nb_planes != 1 || d->layers[1].nb_planes != 1)
+            return AVERROR(ENOSYS); /* compressed, or not split into luma and chroma */
+        for (int k = 0; k < 2; k++) {
+            const AVDRMPlaneDescriptor *p = &d->layers[k].planes[0];
+            planes[k]->fd = d->objects[p->object_index].fd;
+            planes[k]->modifier = d->objects[p->object_index].format_modifier;
+            planes[k]->offset = (int)p->offset;
+            planes[k]->stride = (int)p->pitch;
+            planes[k]->fourcc = d->layers[k].format;
+        }
+    }
+    return 0;
+}
+
+/* Encodes surface `i`; it must not be drawn into until the packet was received. */
+int ud_venc_submit_surface(UdVideoEncoder *e, int i, int64_t pts_us, int force_idr)
+{
+    if (i < 0 || i >= UD_SURFACES || !e->surface[i])
+        return AVERROR(EINVAL);
+    e->surface[i]->pts = pts_us;
+    e->surface[i]->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    return avcodec_send_frame(e->ctx, e->surface[i]);
+}
+
+static void keep_caller_memory(void *opaque, uint8_t *data)
+{
+    (void)opaque;
+    (void)data;
+}
+
+/* Encodes one image (format given at open; NV12: the chroma rows follow the luma rows) without copying
+ * it first: it is uploaded straight from `data`, RGB for the others than NVENC is converted to NV12. `data` must stay valid during this call
+ * only: every backend here has consumed its input when avcodec_send_frame returns. */
+int ud_venc_submit_image(UdVideoEncoder *e, const uint8_t *data, int stride, int64_t pts_us, int force_idr)
+{
+    AVFrame *f = e->rgb, *in = f, *up = NULL;
+    int nv12 = e->src_format == UD_FMT_NV12;
+    int ret;
+
+    av_frame_unref(f);
+    f->format = nv12 ? AV_PIX_FMT_NV12 : e->src_format == UD_FMT_RGB0 ? AV_PIX_FMT_RGB0 : AV_PIX_FMT_BGR0;
+    f->width = e->ctx->width;
+    f->height = e->ctx->height;
+    f->data[0] = (uint8_t *)data;
+    f->linesize[0] = stride;
+    if (nv12) {
+        f->data[1] = f->data[0] + (size_t)stride * (size_t)f->height;
+        f->linesize[1] = stride;
+        f->colorspace = AVCOL_SPC_BT709;
+        f->color_range = AVCOL_RANGE_MPEG;
+        f->color_primaries = AVCOL_PRI_BT709;
+        f->color_trc = AVCOL_TRC_BT709;
+    }
+    /* A frame without a buffer reference would be deep-copied by avcodec_send_frame. */
+    f->buf[0] = av_buffer_create((uint8_t *)data, (size_t)stride * (size_t)(nv12 ? f->height * 3 / 2 : f->height), keep_caller_memory, NULL,
+                                 AV_BUFFER_FLAG_READONLY);
+    if (!f->buf[0])
+        return AVERROR(ENOMEM);
+    if (!nv12 && !is_nvenc(e->backend)) {
+        if (!e->sws) {
+            if (!(e->sws = sws_alloc_context()))
+                return AVERROR(ENOMEM);
+            e->sws->flags = SWS_FAST_BILINEAR;
+            e->sws->threads = 4;
+        }
+        if (!e->frame->buf[0]) { /* VAAPI: the NV12 staging frame */
+            e->frame->format = AV_PIX_FMT_NV12;
+            e->frame->width = f->width;
+            e->frame->height = f->height;
+            if ((ret = av_frame_get_buffer(e->frame, 0)) < 0)
+                return ret;
+        }
+        if ((ret = av_frame_make_writable(e->frame)) < 0)
+            return ret;
+        f->colorspace = AVCOL_SPC_RGB;
+        f->color_range = AVCOL_RANGE_JPEG;
+        e->frame->colorspace = AVCOL_SPC_BT709;
+        e->frame->color_range = AVCOL_RANGE_MPEG;
+        f->color_primaries = e->frame->color_primaries = AVCOL_PRI_BT709;
+        f->color_trc = e->frame->color_trc = AVCOL_TRC_BT709;
+        if ((ret = sws_scale_frame(e->sws, e->frame, f)) < 0)
+            return ret;
+        in = e->frame;
+    }
+    if (is_vaapi(e->backend)) {
+        if (!(up = av_frame_alloc()))
+            return AVERROR(ENOMEM);
+        if ((ret = av_hwframe_get_buffer(e->frames, up, 0)) < 0 || (ret = av_hwframe_transfer_data(up, in, 0)) < 0) {
+            av_frame_free(&up);
+            return ret;
+        }
+        up->colorspace = AVCOL_SPC_BT709;
+        up->color_range = AVCOL_RANGE_MPEG;
+        in = up;
+    }
+    in->pts = pts_us;
+    in->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    ret = avcodec_send_frame(e->ctx, in);
+    av_frame_free(&up);
+    av_frame_unref(f);
+    return ret;
+}
+#endif
+
 /* NVENC / AMF / x264: returns writable NV12 planes in system memory. */
 int ud_venc_sw_begin_frame(UdVideoEncoder *e, uint8_t **y, int *y_stride, uint8_t **uv, int *uv_stride)
 {
     int ret;
-    if (e->backend == UD_BACKEND_QSV)
+    if (e->backend == UD_BACKEND_QSV || e->frames || e->src_format != UD_FMT_NV12)
         return AVERROR(EINVAL);
     if ((ret = av_frame_make_writable(e->frame)) < 0)
         return ret;
@@ -391,7 +700,7 @@ int ud_venc_submit(UdVideoEncoder *e, int64_t pts_us, int force_idr)
     e->frame->pts = pts_us;
     e->frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     ret = avcodec_send_frame(e->ctx, e->frame);
-    if (e->backend == UD_BACKEND_QSV)
+    if (e->frames)
         av_frame_unref(e->frame); /* the encoder holds its own reference */
     return ret;
 }
@@ -410,6 +719,9 @@ int ud_venc_receive(UdVideoEncoder *e, UdPacket *out)
     out->size = e->pkt->size;
     out->pts = e->pkt->pts;
     out->keyframe = (e->pkt->flags & AV_PKT_FLAG_KEY) != 0;
+#ifndef _WIN32
+    ud_awake_kick(e->awake);
+#endif
     return 0;
 }
 

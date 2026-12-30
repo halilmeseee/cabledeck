@@ -1,12 +1,16 @@
 package com.halil.cabledeck
 
 import com.halil.cabledeck.media.AudioSyncGate
+import com.halil.cabledeck.media.AvSyncClock
 import com.halil.cabledeck.protocol.AnnexB
 import com.halil.cabledeck.protocol.ByteBufferPool
+import com.halil.cabledeck.protocol.ControlMessage
 import com.halil.cabledeck.protocol.InputPackets
 import com.halil.cabledeck.protocol.PacketHeader
 import com.halil.cabledeck.protocol.PacketIo
 import com.halil.cabledeck.protocol.Protocol
+import com.halil.cabledeck.usb.AdbListener
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -96,5 +100,44 @@ class CableDeckCoreTest {
         assertSame(com.halil.cabledeck.protocol.ControlMessage.HelloRequest, parsed)
         val again = com.halil.cabledeck.protocol.ControlMessage.fromUtf8Bytes(parsed.toUtf8Bytes())
         assertSame(com.halil.cabledeck.protocol.ControlMessage.HelloRequest, again)
+    }
+
+    @Test
+    fun mouseAndKeyPacketsMatchTheHostLayout() {
+        assertArrayEquals(
+            byteArrayOf(3, 1, 0x80.toByte(), 0, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x88.toByte(), 0, 120),
+            InputPackets.mouse(InputPackets.MOUSE_LEFT, 32768, 65535, -120, 120)
+        )
+        assertArrayEquals(byteArrayOf(4, 1, 0, 30), InputPackets.key(30, true))
+        assertArrayEquals(byteArrayOf(4, 0, 0, 30), InputPackets.key(30, false))
+    }
+
+    @Test
+    fun configInputIsOptional() {
+        val base = """{"type":"config","version":1,"video":{"codec":"h264","width":2800,"height":1752,"fps":120}"""
+        val old = ControlMessage.fromJson(JSONObject("$base}")) as ControlMessage.Config
+        assertTrue(old.input.isEmpty())
+        val new = ControlMessage.fromJson(JSONObject("""$base,"input":["mouse","keyboard"]}""")) as ControlMessage.Config
+        assertEquals(setOf("mouse", "keyboard"), new.input)
+    }
+
+    @Test
+    fun videoWindowReportsAverageAndWorstLatency() {
+        var now = 1_000_000L
+        val clock = AvSyncClock { now }
+        clock.updateLinkStats(500, 0)
+        clock.onVideoFrameRendered(now - 10_000)
+        clock.onVideoFrameRendered(now - 30_000)
+        assertEquals(AvSyncClock.VideoWindow(2, 20_000, 30_000), clock.takeVideoWindow())
+        now += 1
+        assertEquals(0, clock.takeVideoWindow().frames)
+    }
+
+    @Test
+    fun onlyAdbMayConnect() {
+        assertTrue(AdbListener.isAdbUid(2000))
+        assertTrue(AdbListener.isAdbUid(0))
+        assertFalse(AdbListener.isAdbUid(10_123))
+        assertFalse(AdbListener.isAdbUid(-1))
     }
 }

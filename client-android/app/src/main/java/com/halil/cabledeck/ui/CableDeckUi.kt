@@ -865,6 +865,7 @@ private fun FullscreenStreamCanvas(
                     })
                     setOnTouchListener { view, event -> inputManager.onTouchEvent(view, event) }
                     setOnHoverListener { view, event -> inputManager.onHoverEvent(view, event) }
+                    setOnGenericMotionListener { view, event -> inputManager.onGenericMotionEvent(view, event) }
                 }
                 container.addView(sv)
                 container.tag = sv

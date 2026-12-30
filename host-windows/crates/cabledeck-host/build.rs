@@ -1,12 +1,58 @@
-//! Compiles the C FFmpeg wrapper and copies FFmpeg's DLLs next to the exe.
+//! Compiles the C wrappers. Windows: links the FFmpeg package in FFMPEG_DIR and copies its DLLs next
+//! to the exe. Linux: links the distribution's FFmpeg and PipeWire (pkg-config).
 
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
     println!("cargo:rerun-if-changed=csrc/ud_ffmpeg.c");
+    match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => windows(),
+        Ok("linux") => linux(),
+        other => panic!("cabledeck-host supports Windows and Linux, not {other:?}"),
+    }
+}
+
+fn linux() {
+    for f in ["ud_awake.c", "ud_awake.h", "ud_surface.h", "ud_pipewire.c", "ud_gl.c", "ud_gl.h"] {
+        println!("cargo:rerun-if-changed=csrc/{f}");
+    }
+    let probe = |name: &str, min: &str, package: &str| {
+        pkg_config::Config::new().atleast_version(min).probe(name).unwrap_or_else(|e| {
+            panic!("{name} >= {min} not found (Arch: pacman -S {package}).\n{e}")
+        })
+    };
+    // FFmpeg 7.1+: libswscale's SwsContext API.
+    let ffmpeg = [probe("libavcodec", "61.19", "ffmpeg"), probe("libavutil", "59.39", "ffmpeg"), probe("libswscale", "8.3", "ffmpeg")];
+    let pipewire = probe("libpipewire-0.3", "0.3.65", "pipewire");
+    let gl = [
+        probe("egl", "1.5", "libglvnd"),
+        probe("glesv2", "3.0", "libglvnd"),
+        probe("wayland-client", "1.20", "wayland"),
+        probe("libdrm", "2.4.100", "libdrm"), // drm_fourcc.h only
+    ];
+
+    cc::Build::new()
+        .file("csrc/ud_ffmpeg.c").file("csrc/ud_awake.c")
+        .includes(ffmpeg.iter().flat_map(|l| &l.include_paths))
+        .warnings(true)
+        .compile("ud_ffmpeg");
+    let mut pw = cc::Build::new();
+    pw.file("csrc/ud_pipewire.c").file("csrc/ud_gl.c").warnings(true);
+    for dir in pipewire.include_paths.iter().chain(gl.iter().flat_map(|l| &l.include_paths)) {
+        // System headers: SPA's inline builders are not ours to fix.
+        pw.flag("-isystem").flag(dir);
+    }
+    pw.compile("ud_pipewire");
+    // After the static wrappers, so the linker resolves their symbols.
+    for lib in ffmpeg.iter().chain([&pipewire]).chain(&gl[..3]).flat_map(|l| &l.libs) {
+        println!("cargo:rustc-link-lib=dylib={lib}");
+    }
+}
+
+fn windows() {
+    println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
     println!("cargo:rerun-if-changed=cabledeck-host.rc");
     println!("cargo:rerun-if-changed=../../../assets/icon/cabledeck.ico");
 

@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import android.view.Surface
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -41,6 +42,7 @@ import com.halil.cabledeck.protocol.VideoConfig
 import com.halil.cabledeck.ui.CableDeckRoot
 import com.halil.cabledeck.ui.CableDeckTheme
 import com.halil.cabledeck.usb.AccessorySession
+import com.halil.cabledeck.usb.AdbListener
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -52,6 +54,10 @@ class MainActivity : ComponentActivity(), AccessorySession.Listener {
     private lateinit var settingsStore: SettingsStore
     private lateinit var accessorySession: AccessorySession
     private lateinit var inputManager: InputManager
+    private lateinit var adbListener: AdbListener
+
+    /** The user ended sharing: a host that keeps trying must not start it again. */
+    private var stoppedByUser = false
 
     private var sessionState by mutableStateOf<AccessorySession.State>(AccessorySession.State.WaitingForUsb)
     private var isSharing by mutableStateOf(false)
@@ -115,10 +121,14 @@ class MainActivity : ComponentActivity(), AccessorySession.Listener {
 
         inputManager = MotionInputManager(
             isPenEnabled = { settingsStore.current.sPenEnabled },
-            isTouchEnabled = { settingsStore.current.touchEnabled }
+            isTouchEnabled = { settingsStore.current.touchEnabled },
+            isMouseAccepted = { accessorySession.acceptsMouse },
+            isKeyboardAccepted = { accessorySession.acceptsKeyboard }
         ) { payload, timestampUs ->
             accessorySession.sendInputPacket(payload, timestampUs)
         }
+
+        adbListener = AdbListener { pipe -> accessorySession.open(pipe) }
 
         ContextCompat.registerReceiver(
             this,
@@ -157,9 +167,9 @@ class MainActivity : ComponentActivity(), AccessorySession.Listener {
                         accessorySession.detachSurface()
                     },
                     onToggleSharing = {
-                        if (isSharing) stopSharing() else startSharing()
+                        if (isSharing) stopByUser() else startSharing()
                     },
-                    onStopSharing = { stopSharing() },
+                    onStopSharing = { stopByUser() },
                     onSelectResolution = { settingsStore.setResolution(it) },
                     onToggleAudio = { enabled ->
                         settingsStore.setAudioEnabled(enabled)
@@ -182,6 +192,20 @@ class MainActivity : ComponentActivity(), AccessorySession.Listener {
         handleUsbIntent(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!stoppedByUser) adbListener.start()
+    }
+
+    /** Hosts coming in through adb are only served while the app is on screen. */
+    override fun onStop() {
+        super.onStop()
+        adbListener.stop()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        (isSharing && inputManager.onKeyEvent(event)) || super.dispatchKeyEvent(event)
+
     override fun onResume() {
         super.onResume()
         applyDisplayMode(fullscreen = isSharing)
@@ -194,6 +218,8 @@ class MainActivity : ComponentActivity(), AccessorySession.Listener {
         if (hasFocus) {
             applyDisplayMode(fullscreen = isSharing)
             lockDisplayRefreshRate(targetRefreshRateHz())
+        } else {
+            inputManager.releaseKeys()
         }
     }
 
@@ -244,7 +270,7 @@ class MainActivity : ComponentActivity(), AccessorySession.Listener {
         }
         if (usbManager.hasPermission(accessory)) {
             openAccessoryAndStream(accessory)
-        } else if (permissionRequestedForAccessory != accessory) {
+        } else if (!AccessorySession.isSameAccessory(permissionRequestedForAccessory, accessory)) {
             permissionRequestedForAccessory = accessory
             sessionState = AccessorySession.State.AwaitingPermission
             val permIntent = Intent(ACTION_USB_PERMISSION).setPackage(packageName)
@@ -262,6 +288,8 @@ class MainActivity : ComponentActivity(), AccessorySession.Listener {
     }
 
     private fun startSharing() {
+        stoppedByUser = false
+        adbListener.start()
         probeAttachedAccessory()
         startFullscreenCanvas()
     }
@@ -270,6 +298,12 @@ class MainActivity : ComponentActivity(), AccessorySession.Listener {
         isSharing = true
         applyDisplayMode(fullscreen = true)
         lockDisplayRefreshRate(targetRefreshRateHz())
+    }
+
+    private fun stopByUser() {
+        stoppedByUser = true
+        adbListener.stop()
+        stopSharing()
     }
 
     private fun stopSharing() {

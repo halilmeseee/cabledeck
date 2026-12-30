@@ -7,17 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use cabledeck_protocol::{
-    error_code, packet_type, read_packet, read_packet_into, write_packet, Config, ControlMessage, ErrorMessage, Hello, Pong, ProtocolError,
+    error_code, packet_type, read_packet, read_packet_into, write_packet, write_packet_vectored, Config, ControlMessage, ErrorMessage, Hello, Pong, ProtocolError,
     VideoConfig, PROTOCOL_VERSION,
 };
 
-use crate::driver_ctl::{Driver, VirtualMonitor};
+use crate::ffenc::EncoderChoice;
+use crate::monitor::{self, MonitorSlot, Target};
 use crate::transport::Link;
-use crate::{audio, audio_route, clock, display, gpu, gpu_select, input, status, vdd, video, DisplayChoice, Options};
+use crate::{audio, clock, gpu_select, input, status, video, Options};
 
-/// TCP (`--connect`): the app answers at once or is not running.
+/// TCP (`--connect`) and the adb tunnel: the app answers at once or is not running.
 const HELLO_TIMEOUT_TCP: Duration = Duration::from_secs(3);
 /// AOA2: Android may first ask "Open CableDeck for this USB accessory?" or start the app.
 const HELLO_TIMEOUT_USB: Duration = Duration::from_secs(30);
@@ -107,120 +108,6 @@ impl Shared {
     }
 }
 
-/// Virtual monitor kept across sessions. A short USB drop ends the session, but detaching
-/// the monitor would make Windows tear down and rebuild the display layout (windows move, the
-/// laptop screen flickers). So the monitor stays attached for a grace
-/// period and the next session with the same mode reuses it.
-pub struct MonitorSlot {
-    attached: Option<AttachedMonitor>,
-    idle_since: Option<Instant>,
-}
-
-struct AttachedMonitor {
-    _monitor: VirtualMonitor, // dropping it detaches the display
-    width: u32,
-    height: u32,
-    fps: u32,
-}
-
-impl MonitorSlot {
-    pub fn new() -> Self {
-        Self { attached: None, idle_since: None }
-    }
-
-    /// A session ended; the grace period starts now.
-    pub fn session_ended(&mut self) {
-        if self.attached.is_some() && self.idle_since.is_none() {
-            self.idle_since = Some(Instant::now());
-        }
-    }
-
-    /// Time left before an idle monitor is detached (None: nothing to expire).
-    pub fn time_left(&self, grace: Duration) -> Option<Duration> {
-        self.idle_since.filter(|_| self.attached.is_some()).map(|t| grace.saturating_sub(t.elapsed()))
-    }
-
-    /// Detaches the monitor once it has been idle for `grace`.
-    pub fn expire(&mut self, grace: Duration) {
-        if self.time_left(grace) == Some(Duration::ZERO) {
-            log::info!("{grace:?} içinde yeniden bağlanılmadı; sanal ekran kaldırılıyor");
-            self.attached = None;
-            self.idle_since = None;
-        }
-    }
-}
-
-/// Attaches (or reuses) the virtual monitor for `mode` and returns its GDI source name; `None`
-/// when Windows keeps it off the desktop (Win+P "PC screen only").
-fn prepare_monitor(slot: &mut MonitorSlot, driver: &Arc<Driver>, mode: &Mode) -> Result<Option<String>> {
-    slot.idle_since = None;
-    if let Some(m) = &slot.attached {
-        if (m.width, m.height, m.fps) == (mode.width, mode.height, mode.fps) {
-            if let Some(v) = display::find_virtual_display()? {
-                log::info!("Sanal ekran korunuyor ({}x{}@{}, {}); yeniden takılmadı", m.width, m.height, m.fps, v.gdi_name);
-                return Ok(Some(v.gdi_name));
-            }
-            return Ok(display::wait_for_virtual_display(Duration::from_secs(8))?.map(|v| v.gdi_name));
-        }
-        log::info!("Mod değişti ({}x{}@{} → {}x{}@{}); sanal ekran yeniden takılıyor", m.width, m.height, m.fps, mode.width, mode.height, mode.fps);
-        slot.attached = None;
-    }
-    // Render on the GPU gpu_select picks (laptop: the iGPU, so the dGPU sleeps).
-    let render = gpu_select::render_adapter()?.context("donanım GPU bulunamadı")?.info;
-    let monitor = VirtualMonitor::attach(driver, mode.width, mode.height, mode.fps, render.luid)?;
-    slot.attached = Some(AttachedMonitor { _monitor: monitor, width: mode.width, height: mode.height, fps: mode.fps });
-    let Some(v) = display::wait_for_virtual_display(Duration::from_secs(8))? else {
-        return Ok(None);
-    };
-    display::apply_mode(&v, mode.width, mode.height, mode.fps);
-    Ok(Some(v.gdi_name))
-}
-
-/// Picks and prepares the monitor to stream and returns its GDI source name.
-///
-/// `auto`: signed VirtualDrivers VDD → legacy UD IDD (`driver-idd`, needs test signing) →
-/// an active secondary monitor → the primary screen mirrored (if `mirror_fallback`).
-fn prepare_display(slot: &mut MonitorSlot, driver: Option<&Arc<Driver>>, opts: &Options, mode: &Mode) -> Result<String> {
-    let choice = opts.display;
-    if matches!(choice, DisplayChoice::Auto | DisplayChoice::Vdd) {
-        if let Some(gdi) = vdd::prepare(mode)? {
-            return Ok(gdi);
-        }
-        if choice == DisplayChoice::Vdd {
-            log::warn!("Virtual Display Driver ekranı bulunamadı ({})", vdd::settings_path().display());
-        }
-    }
-    if matches!(choice, DisplayChoice::Auto | DisplayChoice::Idd) {
-        match driver {
-            Some(d) => {
-                if let Some(gdi) = prepare_monitor(slot, d, mode)? {
-                    return Ok(gdi);
-                }
-            }
-            None if choice == DisplayChoice::Idd => log::warn!("UD IDD sürücüsü (legacy) yüklü değil"),
-            None => {}
-        }
-    }
-    if matches!(choice, DisplayChoice::Auto | DisplayChoice::Secondary) {
-        if let Some(v) = display::find_secondary_display()? {
-            log::info!("Sanal ekran yok; etkin ikincil ekran {} yakalanıyor", v.gdi_name);
-            return Ok(v.gdi_name);
-        }
-    }
-    // The mirror fallback applies to `auto` only: an explicit --display vdd|idd|secondary fails instead.
-    if choice == DisplayChoice::Mirror || (choice == DisplayChoice::Auto && opts.mirror_fallback) {
-        let primary = display::primary_gdi_name().context("birincil ekran bulunamadı")?;
-        if choice != DisplayChoice::Mirror {
-            log::warn!("Sanal/ikincil ekran bulunamadı; birincil ekran {primary} ayna modunda yakalanıyor");
-        }
-        return Ok(primary);
-    }
-    bail!(
-        "yakalanacak ekran yok: Virtual Display Driver'ı kurun (https://github.com/VirtualDrivers/Virtual-Display-Driver) \
-         veya --mirror ile birincil ekranı yansıtın"
-    )
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum SessionEnd {
     /// Connected but no hello: the app is not listening yet.
@@ -235,7 +122,7 @@ fn send_error_now(stream: &mut Box<dyn Link>, code: &str, message: impl Into<Str
 }
 
 fn read_hello(stream: &mut Box<dyn Link>) -> Result<Option<Hello>> {
-    let timeout = if stream.kind() == "tcp" { HELLO_TIMEOUT_TCP } else { HELLO_TIMEOUT_USB };
+    let timeout = if stream.kind() == "aoa" { HELLO_TIMEOUT_USB } else { HELLO_TIMEOUT_TCP };
     stream.set_read_timeout(Some(timeout))?;
     let deadline = Instant::now() + timeout;
     let mut asked = false;
@@ -323,7 +210,10 @@ fn drop_stale_video(batch: &mut Vec<OutPacket>) -> usize {
 }
 
 fn writer_loop(stream: Box<dyn Link>, rx: Receiver<OutPacket>, shared: Arc<Shared>) {
-    let mut w = BufWriter::with_capacity(512 * 1024, stream);
+    // A socket takes header + payload in one gathered write, straight from the packet's buffer. The
+    // USB pipe wants few, large bulk transfers, so there packets are joined in a buffer first.
+    let gathers = stream.gathers_writes();
+    let mut w = BufWriter::with_capacity(if gathers { 0 } else { 512 * 1024 }, stream);
     let mut batch: Vec<OutPacket> = Vec::with_capacity(OUT_QUEUE);
     let result = (|| -> std::io::Result<()> {
         while let Ok(first) = rx.recv() {
@@ -340,14 +230,18 @@ fn writer_loop(stream: Box<dyn Link>, rx: Receiver<OutPacket>, shared: Arc<Share
                 shared.video_queued.fetch_sub(dropped, Ordering::AcqRel);
                 log::debug!("gönderim: IDR öncesi {dropped} eski video karesi atıldı");
             }
+            // Counted as queued until flushed: a blocked USB / socket write is backlog too.
+            let videos = batch.iter().filter(|p| p.packet_type == packet_type::VIDEO).count();
             for p in batch.drain(..) {
-                if p.packet_type == packet_type::VIDEO {
-                    shared.video_queued.fetch_sub(1, Ordering::AcqRel);
+                if gathers {
+                    write_packet_vectored(w.get_mut(), p.packet_type, p.flags, p.timestamp_us, &p.payload)?;
+                } else {
+                    write_packet(&mut w, p.packet_type, p.flags, p.timestamp_us, &p.payload)?;
                 }
-                write_packet(&mut w, p.packet_type, p.flags, p.timestamp_us, &p.payload)?;
                 shared.pool.put(p.payload);
             }
             w.flush()?;
+            shared.video_queued.fetch_sub(videos, Ordering::AcqRel);
         }
         Ok(())
     })();
@@ -359,11 +253,11 @@ fn writer_loop(stream: Box<dyn Link>, rx: Receiver<OutPacket>, shared: Arc<Share
     shared.abort();
 }
 
-fn reader_loop(stream: &mut Box<dyn Link>, tx: &SyncSender<OutPacket>, shared: &Shared, gdi: &str, opts: &Options) -> Result<()> {
+fn reader_loop(stream: &mut Box<dyn Link>, tx: &SyncSender<OutPacket>, shared: &Shared, target: &Target, opts: &Options) -> Result<()> {
     stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
-    // Synthetic pen/touch devices are created on the first INPUT packet and removed (pointers
-    // lifted) when the session ends.
-    let mut injector: Option<input::Injector> = None;
+    // Synthetic input devices are created on the first INPUT packet (Linux: at once) and removed
+    // (pointers lifted) when the session ends.
+    let mut injector = input::EAGER.then(|| input::Injector::new(target.clone(), opts));
     let mut payload = Vec::with_capacity(512);
     while !shared.stop.load(Ordering::Relaxed) {
         let header = match read_packet_into(stream, &mut payload) {
@@ -376,7 +270,7 @@ fn reader_loop(stream: &mut Box<dyn Link>, tx: &SyncSender<OutPacket>, shared: &
             Err(e) => return Err(e.into()),
         };
         if header.packet_type == packet_type::INPUT {
-            injector.get_or_insert_with(|| input::Injector::new(gdi.to_owned(), opts.pen, opts.touch)).handle(&payload);
+            injector.get_or_insert_with(|| input::Injector::new(target.clone(), opts)).handle(&payload);
             continue;
         }
         if header.packet_type != packet_type::CONTROL {
@@ -384,7 +278,7 @@ fn reader_loop(stream: &mut Box<dyn Link>, tx: &SyncSender<OutPacket>, shared: &
         }
         match ControlMessage::from_payload(&payload) {
             Ok(ControlMessage::Ping(p)) => {
-                crate::telemetry::ping(p.client_time_us);
+                crate::telemetry::ping(p.client_time_us, p.latency_us);
                 let pong = ControlMessage::Pong(Pong { seq: p.seq, client_time_us: p.client_time_us, host_time_us: clock::now_us() });
                 if tx.send(OutPacket::control(&pong)).is_err() {
                     return Ok(());
@@ -428,7 +322,6 @@ pub fn device_name(device: Option<&cabledeck_protocol::DeviceInfo>) -> String {
 
 pub fn run(
     mut stream: Box<dyn Link>,
-    driver: Option<&Arc<Driver>>,
     opts: &Options,
     slot: &mut MonitorSlot,
 ) -> Result<SessionEnd> {
@@ -456,7 +349,7 @@ pub fn run(
         send_error_now(&mut stream, error_code::UNSUPPORTED_CODEC, "host sends hevc or h264 only");
         bail!("istemci HEVC/H.264 desteklemiyor");
     }
-    if let gpu::EncoderChoice::Fixed(b) = opts.encoder {
+    if let EncoderChoice::Fixed(b) = opts.encoder {
         if !codecs.contains(&b.codec()) {
             send_error_now(&mut stream, error_code::UNSUPPORTED_CODEC, format!("host encoder {} needs {}", b.ffmpeg_name(), b.codec()));
             bail!("--encoder {} için istemci {} desteklemiyor", b.ffmpeg_name(), b.codec());
@@ -472,25 +365,14 @@ pub fn run(
     }
     let want_audio = opts.audio && hello.audio.codecs.iter().any(|c| c.eq_ignore_ascii_case("opus"));
 
-    // 1) Monitor to stream: VDD, legacy IDD (reused if it survived a short disconnect), secondary or mirror.
-    let gdi = match prepare_display(slot, driver, opts, &mode) {
+    // 1) Monitor to stream (a virtual one that survived a short disconnect is reused).
+    let target = match monitor::prepare(slot, opts, &mode) {
         Ok(v) => v,
         Err(e) => {
             send_error_now(&mut stream, error_code::DISPLAY_FAILED, format!("{e:#}"));
             return Err(e);
         }
     };
-    // Scale only our own virtual monitor: never a real secondary screen or the mirrored primary.
-    if let Some(pct) = opts.scale {
-        if display::is_virtual_display(&gdi) {
-            match display::set_dpi_scale(&gdi, pct) {
-                Ok(()) => log::info!("Ekran ölçeği: {gdi} = %{pct}"),
-                Err(e) => log::warn!("ekran ölçeği %{pct} uygulanamadı: {e:#}"),
-            }
-        } else {
-            log::info!("Ekran ölçeği %{pct} atlandı: {gdi} sanal ekran değil");
-        }
-    }
 
     // 2) Capture/encoder threads; they report readiness, then wait for "start".
     let shared = Arc::new(Shared::new(Some(stream.try_clone_link()?)));
@@ -499,15 +381,17 @@ pub fn run(
     let (vready_tx, vready_rx) = mpsc::channel();
     let (vstart_tx, vstart_rx) = mpsc::channel();
     let video_thread = {
-        let (shared, tx, gdi, choice) = (shared.clone(), tx.clone(), gdi.clone(), opts.encoder);
+        let (shared, tx, target, choice) = (shared.clone(), tx.clone(), target.clone(), opts.encoder);
         thread::Builder::new()
             .name("video".into())
-            .spawn(move || video::run(gdi, mode, choice, codecs, shared, tx, vready_tx, vstart_rx))?
+            .spawn(move || video::run(target, mode, choice, codecs, shared, tx, vready_tx, vstart_rx))?
     };
     // Default output → virtual audio line for the whole session; dropping `_route` (any return
-    // below, the session ending or failing) puts the previous speaker back.
+    // below, the session ending or failing) puts the previous speaker back. (Linux: audio::run does
+    // both, because the virtual speaker lives in its stream.)
+    #[cfg(windows)]
     let _route = if want_audio {
-        audio_route::route_to_virtual().unwrap_or_else(|e| {
+        crate::audio_route::route_to_virtual().unwrap_or_else(|e| {
             log::warn!("Ses: varsayılan çıkış değiştirilemedi: {e:#}");
             None
         })
@@ -517,8 +401,8 @@ pub fn run(
     let (aready_tx, aready_rx) = mpsc::channel();
     let (astart_tx, astart_rx) = mpsc::channel();
     let audio_thread = if want_audio {
-        let (shared, tx) = (shared.clone(), tx.clone());
-        Some(thread::Builder::new().name("audio".into()).spawn(move || audio::run(shared, tx, aready_tx, astart_rx))?)
+        let (opts, shared, tx) = (opts.clone(), shared.clone(), tx.clone());
+        Some(thread::Builder::new().name("audio".into()).spawn(move || audio::run(opts, shared, tx, aready_tx, astart_rx))?)
     } else {
         drop(aready_tx);
         None
@@ -561,6 +445,7 @@ pub fn run(
             bitrate_kbps: mode.bitrate_kbps,
         },
         audio: audio_cfg.clone(),
+        input: input::extra_kinds(opts),
     });
     let _ = tx.send(OutPacket::control(&config));
     log::info!(
@@ -598,7 +483,7 @@ pub fn run(
         t.bitrate_kbps = mode.bitrate_kbps;
         t.encoder = Some(video_info.backend.ffmpeg_name());
         t.gpu = format!("{} • {}", gpu.name, gpu.kind);
-        t.gdi = Some(gdi.clone());
+        t.gdi = Some(monitor::target_name(&target));
         t.audio_enabled = audio_cfg.is_some();
         t.link = Some(stream.kind());
     });
@@ -606,7 +491,7 @@ pub fn run(
     let _ = astart_tx.send(());
 
     // 4) Read control messages until the connection drops.
-    let result = reader_loop(&mut stream, &tx, &shared, &gdi, opts);
+    let result = reader_loop(&mut stream, &tx, &shared, &target, opts);
     crate::telemetry::session_ended();
     drop(tx);
     teardown(&shared, [Some(video_thread), audio_thread, Some(writer_thread)].into_iter().flatten().collect());
@@ -634,24 +519,7 @@ mod tests {
     }
 
     fn opts() -> Options {
-        Options {
-            encoder: gpu::EncoderChoice::Auto,
-            display: DisplayChoice::Auto,
-            mirror_fallback: true,
-            max_bitrate_kbps: 80_000,
-            fps: None,
-            audio: true,
-            connect: None,
-            verbose: false,
-            self_test: false,
-            restore_audio: false,
-            vdd_preset: Vec::new(),
-            resolution: None,
-            scale: None,
-            pen: true,
-            touch: true,
-            gui: false,
-        }
+        Options::new(EncoderChoice::Auto)
     }
 
     #[test]

@@ -48,6 +48,10 @@ const BUFFER_HNS: i64 = 200_000;
 /// of a few ms must not move them: every jump looks like A/V skew to the client, which then drops
 /// audio (audible crackle).
 const REANCHOR_GAP_US: u64 = 40_000;
+/// Loopback polling while audio plays, and once it has been silent for [`SILENCE_AFTER`].
+const POLL_ACTIVE: Duration = Duration::from_millis(3);
+const POLL_SILENT: Duration = Duration::from_millis(10);
+const SILENCE_AFTER: Duration = Duration::from_millis(500);
 /// QPC jitter tolerated before an empty-queue forward jump counts as a silence gap.
 const REANCHOR_JITTER_US: u64 = 15_000;
 
@@ -287,7 +291,7 @@ fn open_loopback() -> Result<Loopback> {
     }
 }
 
-pub fn run(shared: Arc<Shared>, tx: SyncSender<OutPacket>, ready: Sender<Option<AudioConfig>>, start: Receiver<()>) {
+pub fn run(_opts: crate::Options, shared: Arc<Shared>, tx: SyncSender<OutPacket>, ready: Sender<Option<AudioConfig>>, start: Receiver<()>) {
     let _com = match ComGuard::init() {
         Ok(g) => g,
         Err(e) => {
@@ -338,13 +342,16 @@ fn stream(lb: &Loopback, enc: &mut OpusEncoder, shared: &Shared, tx: &SyncSender
     let mut volume_read = std::time::Instant::now();
 
     unsafe { lb.client.Start()? };
+    let mut last_data = std::time::Instant::now();
     while !shared.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(3));
+        // Nothing playing: poll at 100 Hz instead of 333 Hz (the WASAPI buffer holds 20 ms).
+        std::thread::sleep(if last_data.elapsed() < SILENCE_AFTER { POLL_ACTIVE } else { POLL_SILENT });
         loop {
             let n = unsafe { lb.capture.GetNextPacketSize()? };
             if n == 0 {
                 break;
             }
+            last_data = std::time::Instant::now();
             let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0u32, 0u32, 0u64);
             unsafe { lb.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))? };
             let ts = clock::hns_to_us(qpc);

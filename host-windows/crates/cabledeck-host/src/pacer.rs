@@ -11,8 +11,14 @@
 
 use std::time::{Duration, Instant};
 
-/// Final part of each wait that is spun instead of slept (timer wake-up jitter).
-const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Final part of each wait that is spun instead of slept (timer wake-up jitter). The high-resolution
+/// timer is late by ~0.5 ms at most nearly always; 1.5 ms of spinning cost 11 % of a core at 120 fps.
+#[cfg(windows)]
+const SPIN_MARGIN: Duration = Duration::from_micros(500);
+/// Linux high-resolution timers wake within ~60 µs (50 µs of it default timer slack). Spinning
+/// the Windows margin here would only burn CPU.
+#[cfg(not(windows))]
+const SPIN_MARGIN: Duration = Duration::from_micros(80);
 
 pub struct FramePacer {
     interval: Duration,

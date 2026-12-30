@@ -1,6 +1,6 @@
 # CableDeck — Kablo Protokolü (v1)
 
-Bu belge, Windows host (`host-windows/`) ile Android alıcı (`client-android/`) arasındaki
+Bu belge, Windows / Linux host (`host-windows/`) ile Android alıcı (`client-android/`) arasındaki
 haberleşme sözleşmesidir. İki taraf da **yalnızca** bu belgeye göre uygulanır; belirsizlik
 olursa bu belge güncellenir, kod değil.
 
@@ -20,10 +20,11 @@ olursa bu belge güncellenir, kod değil.
 | Aksesuar cihazı | `18D1:2D00` (aksesuar) / `18D1:2D01` (aksesuar + ADB, arayüz 0); Windows'ta WinUSB |
 | Host → cihaz | Bulk OUT. Paket sınırına (`wMaxPacketSize`'ın katı) denk gelen yazımdan sonra sıfır uzunluklu paket |
 | Cihaz → host | Bulk IN; Android tarafı `UsbManager.openAccessory()` dosya tanımlayıcısıyla okur / yazar (≥ 16 KiB okuma tamponu) |
+| adb tüneli (Linux'ta varsayılan) | Aynı bayt akışı. Uygulama `localabstract:cabledeck` soyut Unix soketini dinler ve yalnızca adb'den (uid 0 / 2000) gelen bağlantıyı kabul eder; host yerel adb sunucusundan bu sokete bağlanır (`adb forward tcp:27183 localabstract:cabledeck` ile aynı) |
 | Geliştirme | `cabledeck-host --connect <ip[:port]>`: aynı akış TCP üzerinden (`TCP_NODELAY`, port 27183) |
 
 > **Not — rol isimleri:** Bu belgede "istemci" = Android uygulaması (görüntüyü alan taraf),
-> "host" = Windows (görüntüyü üreten taraf). USB'de host USB host'tur, Android aksesuar cihazıdır.
+> "host" = Windows / Linux (görüntüyü üreten taraf). USB'de host USB host'tur, Android aksesuar cihazıdır.
 
 > **Bağlantı kuruldu sayılması:** host, aksesuar hattını açtıktan sonra bağlantıyı ancak geçerli
 > bir `HELLO` (bkz. §4) aldığında "kurulmuş" sayar (USB'de 30 sn: Android ilk bağlantıda
@@ -276,9 +277,13 @@ sayar** (ileri uyumluluk).
     "sample_rate": 48000,
     "channels": 2,
     "frame_ms": 10
-  }
+  },
+  "input": ["mouse", "key"]
 }
 ```
+
+`input` isteğe bağlıdır: host'un kalem ve dokunma dışında kabul ettiği INPUT türleri (§6.4). Yoksa
+yalnızca kalem ve dokunma gönderilir.
 
 - `video.width`/`height`/`fps`: Sanal ekranın ve kodlanmış akışın **gerçek** değerleri.
   İstemci decoder'ı bu değerlerle yapılandırır.
@@ -291,8 +296,11 @@ sayar** (ileri uyumluluk).
 İstemci, oturum boyunca **1 saniyede bir** `ping` gönderir:
 
 ```json
-{ "type": "ping", "seq": 42, "client_time_us": 987654321 }
+{ "type": "ping", "seq": 42, "client_time_us": 987654321, "latency_us": 23400 }
 ```
+
+`latency_us` isteğe bağlıdır: istemcinin son ölçüm aralığındaki ortalama yakalama → çözülmüş görüntü
+süresi. Host yalnızca gösterir (`diag`, kontrol paneli).
 
 Host, mümkün olan en kısa sürede `pong` ile yanıt verir:
 
@@ -413,7 +421,32 @@ Kalem temas halinde: `x = 0.5`, `y = 0.25`, basınç ≈ `0.5`, tilt_x = `+30°`
 01 03 80 00  40 00 7F FF  0B B8 FC 18  00 00 00 00
 ```
 
-### 6.4 Host davranışı (Windows)
+### 6.4 MOUSE (`kind = 3`, 10 bayt) ve KEY (`kind = 4`, 4 bayt)
+
+Tablete bağlı fare ve klavye. İstemci bunları yalnızca `config.input` (§5.2) listesinde
+`"mouse"` / `"key"` bildiren host'a gönderir; aksi halde Android'de kalırlar.
+
+```
+ Offset  Boyut  Alan        Tip   Açıklama
+   0      1     kind        u8    3
+   1      1     buttons     u8    Basılı düğmeler: 0x01 sol, 0x02 sağ, 0x04 orta, 0x08 geri, 0x10 ileri
+   2      2     x           u16   0..65535
+   4      2     y           u16   0..65535
+   6      2     wheel_v     i16   120 = bir diş yukarı
+   8      2     wheel_h     i16   120 = bir diş sağa
+
+   0      1     kind        u8    4
+   1      1     pressed     u8    1 basıldı, 0 bırakıldı (tekrarlar gönderilmez)
+   2      2     code        u16   Linux evdev tuş kodu (`KeyEvent.getScanCode()`)
+```
+
+### 6.5 Host davranışı (Linux)
+
+- `uinput` ile dört sanal aygıt açılır: çoklu dokunmatik, kalem (basınç, eğim, silgi, yan tuş),
+  mutlak konumlu fare ve klavye. KWin'de dokunmatik ve kalem yayınlanan ekrana bağlanır.
+- Bağlantı koptuğunda basılı her şey bırakılır.
+
+### 6.6 Host davranışı (Windows)
 
 - Kalem ve dokunma, `CreateSyntheticPointerDevice(PT_PEN, 1)` ve
   `CreateSyntheticPointerDevice(PT_TOUCH, 10)` ile oluşturulan sanal aygıtlara

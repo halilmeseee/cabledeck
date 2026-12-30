@@ -8,7 +8,7 @@
 //! | `state`   | `state`: `starting` \| `waiting` (no link) \| `link` (connecting), `link`: `usb` (while linked) |
 //! | `session` | `tablet`, `width`, `height`, `fps`, `encoder`, `gpu`, `gpu_kind`, `gpu_vendor`, `bitrate_kbps`, `audio`, `link` |
 //! | `encoder` | `encoder`, `gpu`, `gpu_kind` (`iGPU` \| `dGPU` \| `CPU`), `gpu_vendor` (`intel` \| `nvidia` \| `amd` \| `cpu`) |
-//! | `fps`     | `fps`, `mbps` (once per second while streaming)                            |
+//! | `fps`     | `fps`, `mbps`, `latency_ms` (tablet's own figure or null); once per second  |
 //! | `audio`   | `device` (captured endpoint)                                               |
 //! | `volume`  | `muted` (Windows volume at 0 / mute: the tablet is silent)                 |
 //! | `ended`   | `reason`                                                                   |
@@ -52,7 +52,7 @@ pub fn exit_when_stdin_closes(on_exit: impl FnOnce() + Send + 'static) {
             }
             log::info!("GUI paylaşımı durdurdu; çıkılıyor");
             on_exit();
-            std::process::exit(0);
+            crate::quit();
         })
         .expect("gui-stdin thread");
 }

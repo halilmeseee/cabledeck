@@ -1,9 +1,13 @@
 package com.halil.cabledeck.input
 
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import com.halil.cabledeck.protocol.InputPackets
 import com.halil.cabledeck.protocol.InputPackets.MAX_CONTACTS
+import kotlin.math.roundToInt
 
 fun interface InputPacketSender {
     fun sendInputPacket(payload: ByteArray, timestampUs: Long)
@@ -12,6 +16,15 @@ fun interface InputPacketSender {
 interface InputManager {
     fun onTouchEvent(view: View, event: MotionEvent): Boolean
     fun onHoverEvent(view: View, event: MotionEvent): Boolean
+
+    /** Mouse wheel and buttons. */
+    fun onGenericMotionEvent(view: View, event: MotionEvent): Boolean
+
+    /** A key of a physical keyboard; `false` leaves it to Android. */
+    fun onKeyEvent(event: KeyEvent): Boolean
+
+    /** The window lost the keyboard: whatever is still held would never be released. */
+    fun releaseKeys()
 }
 
 /**
@@ -21,12 +34,16 @@ interface InputManager {
 class MotionInputManager(
     private val isPenEnabled: () -> Boolean,
     private val isTouchEnabled: () -> Boolean,
+    private val isMouseAccepted: () -> Boolean,
+    private val isKeyboardAccepted: () -> Boolean,
     private val sender: InputPacketSender
 ) : InputManager {
     private var penInRange = false
     private var touchActive = false
     private var lastTouchCount = 0
     private var lastPenTimeMs = 0L
+
+    private val pressedKeys = linkedSetOf<Int>()
 
     private val ids = IntArray(MAX_CONTACTS)
     private val states = IntArray(MAX_CONTACTS)
@@ -38,6 +55,10 @@ class MotionInputManager(
         if (view.width <= 0 || view.height <= 0) return true
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             view.requestUnbufferedDispatch(event)
+        }
+        if (isMouse(event)) {
+            if (isMouseAccepted()) sendMouse(view, event)
+            return true
         }
         val penIndex = stylusIndex(event)
         if (penIndex >= 0) {
@@ -60,6 +81,12 @@ class MotionInputManager(
 
     override fun onHoverEvent(view: View, event: MotionEvent): Boolean {
         if (view.width <= 0 || view.height <= 0) return true
+        if (isMouse(event)) {
+            if (!isMouseAccepted()) return false
+            // The exit that precedes every click reports no new position.
+            if (event.actionMasked != MotionEvent.ACTION_HOVER_EXIT) sendMouse(view, event)
+            return true
+        }
         val penIndex = stylusIndex(event)
         if (penIndex < 0) return false
         if (!isPenEnabled()) {
@@ -71,6 +98,55 @@ class MotionInputManager(
         }
         sendPen(view, event, penIndex, hover = true)
         return true
+    }
+
+    override fun onGenericMotionEvent(view: View, event: MotionEvent): Boolean {
+        if (view.width <= 0 || view.height <= 0 || !isMouse(event) || !isMouseAccepted()) return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_SCROLL -> sendMouse(
+                view,
+                event,
+                (event.getAxisValue(MotionEvent.AXIS_VSCROLL) * InputPackets.WHEEL_NOTCH).roundToInt(),
+                (event.getAxisValue(MotionEvent.AXIS_HSCROLL) * InputPackets.WHEEL_NOTCH).roundToInt()
+            )
+            MotionEvent.ACTION_BUTTON_PRESS,
+            MotionEvent.ACTION_BUTTON_RELEASE -> sendMouse(view, event)
+            else -> return false
+        }
+        return true
+    }
+
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (!isKeyboardAccepted() || event.scanCode == 0 || event.keyCode in LOCAL_KEYS) return false
+        // Volume rockers and pen buttons are keyboards to Android, too, but not alphabetic ones.
+        if (event.device?.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC) return false
+        val pressed = event.action == KeyEvent.ACTION_DOWN
+        // The computer repeats held keys itself.
+        val changed = if (pressed) pressedKeys.add(event.scanCode) else pressedKeys.remove(event.scanCode)
+        if (changed) sender.sendInputPacket(InputPackets.key(event.scanCode, pressed), event.eventTime * 1000)
+        return true
+    }
+
+    override fun releaseKeys() {
+        val nowUs = SystemClock.uptimeMillis() * 1000
+        pressedKeys.forEach { sender.sendInputPacket(InputPackets.key(it, false), nowUs) }
+        pressedKeys.clear()
+    }
+
+    private fun isMouse(event: MotionEvent): Boolean =
+        event.isFromSource(InputDevice.SOURCE_MOUSE) && stylusIndex(event) < 0
+
+    private fun sendMouse(view: View, event: MotionEvent, wheelV: Int = 0, wheelH: Int = 0) {
+        sender.sendInputPacket(
+            InputPackets.mouse(
+                mouseButtons(event.buttonState),
+                InputPackets.norm16(event.x / view.width),
+                InputPackets.norm16(event.y / view.height),
+                wheelV,
+                wheelH
+            ),
+            event.eventTime * 1000
+        )
     }
 
     private fun stylusIndex(event: MotionEvent): Int {
@@ -189,5 +265,29 @@ class MotionInputManager(
         lastTouchCount = 0
     }
 }
+
+internal fun mouseButtons(buttonState: Int): Int {
+    var b = 0
+    if (buttonState and MotionEvent.BUTTON_PRIMARY != 0) b = b or InputPackets.MOUSE_LEFT
+    if (buttonState and MotionEvent.BUTTON_SECONDARY != 0) b = b or InputPackets.MOUSE_RIGHT
+    if (buttonState and MotionEvent.BUTTON_TERTIARY != 0) b = b or InputPackets.MOUSE_MIDDLE
+    if (buttonState and MotionEvent.BUTTON_BACK != 0) b = b or InputPackets.MOUSE_BACK
+    if (buttonState and MotionEvent.BUTTON_FORWARD != 0) b = b or InputPackets.MOUSE_FORWARD
+    return b
+}
+
+/** Keys that keep acting on the tablet. */
+private val LOCAL_KEYS = setOf(
+    KeyEvent.KEYCODE_VOLUME_UP,
+    KeyEvent.KEYCODE_VOLUME_DOWN,
+    KeyEvent.KEYCODE_VOLUME_MUTE,
+    KeyEvent.KEYCODE_BRIGHTNESS_UP,
+    KeyEvent.KEYCODE_BRIGHTNESS_DOWN,
+    KeyEvent.KEYCODE_POWER,
+    KeyEvent.KEYCODE_SLEEP,
+    KeyEvent.KEYCODE_WAKEUP,
+    KeyEvent.KEYCODE_HOME,
+    KeyEvent.KEYCODE_APP_SWITCH
+)
 
 private const val PEN_TIMEOUT_MS = 500L
