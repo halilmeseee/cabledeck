@@ -28,6 +28,11 @@ fn describe(backend: Backend, gpus: &[AdapterInfo]) -> EncoderGpu {
     }
 }
 
+/// Same interface as Windows. Frames are not tied to the capture adapter here: the first that works.
+pub fn probe_order(_capture_vendor: u32) -> Vec<Backend> {
+    Backend::PROBE_ORDER.to_vec()
+}
+
 pub fn encoder_gpu(backend: Backend) -> EncoderGpu {
     describe(backend, &enumerate_adapters().unwrap_or_default())
 }

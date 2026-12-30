@@ -18,29 +18,25 @@ crates/cabledeck-host       Uygulama
   src/driver_ctl.rs  Legacy UD IddCx sürücüsüne IOCTL; VirtualMonitor (RAII): drop = ekran kaldırılır
   src/vdd.rs         İmzalı VirtualDrivers VDD: vdd_settings.xml mod ekleme + RELOAD_DRIVER (pipe)
   src/display.rs     Ekranı topolojide bulma (VDD, "UD Virtual", ikincil, birincil), mod ayarı
-  src/gpu.rs         Adaptörler, RTX güç durumu (D0/D3), PDH 3D yükü → QSV/NVENC kararı
-  src/capture.rs     DXGI Desktop Duplication (Intel) + imleç + GPU'da BGRA→NV12 (BT.709)
+  src/gpu.rs         DXGI adaptör listesi
+  src/gpu_select.rs  Sanal ekranın GPU'su; yakalayan adaptöre göre kodlayıcı sırası
+  src/capture.rs     DXGI Desktop Duplication + imleç + GPU'da BGRA→NV12 (BT.709)
   src/video.rs       Kodlama döngüsü, IDR istekleri, VPS/SPS/PPS garantisi, kuyruk taşmasında kare atlama
   src/audio.rs       WASAPI loopback → Opus 48 kHz stereo, 10 ms
   src/session.rs     Handshake (hello → sanal ekran → config → akış), ping/pong, kopma
-  csrc/ud_ffmpeg.c   İnce FFmpeg köprüsü (hevc_qsv zero-copy, hevc_nvenc, hevc_amf, libx264, libopus)
+  csrc/ud_ffmpeg.c   İnce FFmpeg köprüsü (hevc_qsv zero-copy, hevc_nvenc, hevc_nvenc-h264|amf|amf-h264|x264, libx264, libopus)
 ```
 
-## Güç ve GPU kuralı
+## GPU kuralı
 
-| Durum | Kodlayıcı | Not |
-|---|---|---|
-| RTX 4060 D3 (uyku) veya yok | `hevc_qsv` | RTX'e hiçbir sorgu gitmez; güç durumu PnP yöneticisinin önbelleğinden okunur |
-| RTX D0, 3D yükü < %20 | `hevc_qsv` | |
-| RTX D0, 3D yükü ≥ %20 (oyun vb.) | `hevc_nvenc` | Yük %5'in altına inince QSV'ye döner (3 sn'de bir kontrol, yeni IDR ile) |
+Kodlayıcı, yakalanan ekranın adaptörünü izler: NVIDIA → NVENC, Intel → QSV, AMD → AMF;
+hiçbiri açılmazsa `libnvenc-h264|amf|amf-h264|x264`.
 
-- Yakalama cihazı **her zaman** sanal ekranın bağlı olduğu adaptörde oluşturulur. Sürücü bunu
-  Intel'e sabitler. Ekran yine de NVIDIA'ya düşerse `cabledeck-host` yakalamayı reddeder, D3D11 device
-  açmaz.
-- QSV yolu zero-copy çalışır: NV12 doku, aynı Intel D3D11 cihazındaki QSV havuzuna GPU'da
-  kopyalanır.
-- NVENC yolunda NV12 kare sistem belleğine okunur. iGPU belleği zaten sistem RAM'i olduğu için
-  bu ucuzdur. NVENC kendi CUDA bağlamını yalnızca RTX zaten uyanıkken açar.
+- Yakalama cihazı **her zaman** yakalanan ekranın bağlı olduğu adaptörde oluşturulur. Hibrit
+  dizüstünde sanal ekran entegre GPU'ya sabitlenir; MUX / dGPU-only modda NVIDIA'dadır.
+- QSV ve (yakalama NVIDIA'daysa) NVENC sıfır-kopya çalışır: NV12 doku aynı D3D11 cihazında kalır.
+- Intel yakalayıp QSV açılamazsa NVENC'e düşülür: NV12 kare sistem belleğine okunup diğer GPU'ya
+  yüklenir. `diag` bunu "Çapraz GPU" uyarısıyla gösterir.
 
 ## Derleme
 
@@ -67,7 +63,7 @@ klasöre koyun.
 
 | Seçenek | Açıklama |
 |---|---|
-| `--encoder auto\|qsv\|nvenc\|amf\|x264` | Varsayılan `auto` (ya da `CABLEDECK_ENCODER`): `hevc_qsv → hevc_nvenc → hevc_amf → libx264` donanım testi, çalışan ilki. libx264 (H.264) yalnızca istemci `h264` bildirirse |
+| `--encoder auto\|qsv\|qsv-h264\|nvenc\|nvenc-h264\|amf\|amf-h264\|x264` | Varsayılan `auto` (ya da `CABLEDECK_ENCODER`): yakalayan GPU'nun kodlayıcısı (GPU kuralı), son çare `libx264` |
 | `--display auto\|vdd\|idd\|secondary\|mirror` | Yakalanan ekran. `auto`: VDD → legacy UD IDD → ikincil ekran → birincil ekran aynası |
 | `--mirror` / `--no-mirror-fallback` | Doğrudan ayna / sanal-ikincil ekran yoksa hata ver |
 | `--max-bitrate <kbps>` | Üst sınır, varsayılan 80000. Otomatik değer ≈ 0,08 bit/piksel (2560x1600@120 ≈ 39 Mbps) |

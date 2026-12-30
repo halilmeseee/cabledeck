@@ -11,7 +11,7 @@
  *   - NVENC: hevc_nvenc. Captured on the NVIDIA GPU: D3D11 textures on the capture
  *            device (zero-copy). Captured elsewhere (Optimus): system-memory NV12
  *            frames, and no D3D11 device is created on the NVIDIA GPU by us.
- *   - AMF  : hevc_amf (AMD), system-memory NV12 frames.
+ *   - AMF  : hevc_amf / h264_amf (AMD), system-memory NV12 frames.
  *   - x264 : libx264 (H.264, software), system-memory NV12 frames. Last resort
  *            when no hardware HEVC encoder works; the client must accept h264.
  *   Linux (ud_venc_submit_image: an NV12 or packed 32-bit RGB image in system memory):
@@ -58,6 +58,8 @@
 #define UD_BACKEND_NVENC_H264 4
 #define UD_BACKEND_VAAPI_H264 5
 #define UD_BACKEND_VAAPI 6
+#define UD_BACKEND_QSV_H264 7
+#define UD_BACKEND_AMF_H264 8
 
 /* Input pixel formats (`src_format`). */
 #define UD_FMT_NV12 0
@@ -67,6 +69,16 @@
 static int is_nvenc(int backend)
 {
     return backend == UD_BACKEND_NVENC || backend == UD_BACKEND_NVENC_H264;
+}
+
+static int is_qsv(int backend)
+{
+    return backend == UD_BACKEND_QSV || backend == UD_BACKEND_QSV_H264;
+}
+
+static int is_amf(int backend)
+{
+    return backend == UD_BACKEND_AMF || backend == UD_BACKEND_AMF_H264;
 }
 
 static int is_vaapi(int backend)
@@ -84,6 +96,8 @@ static const char *backend_name(int backend)
     case UD_BACKEND_NVENC_H264: return "h264_nvenc";
     case UD_BACKEND_VAAPI_H264: return "h264_vaapi";
     case UD_BACKEND_VAAPI: return "hevc_vaapi";
+    case UD_BACKEND_QSV_H264: return "h264_qsv";
+    case UD_BACKEND_AMF_H264: return "h264_amf";
     default: return NULL;
     }
 }
@@ -252,7 +266,8 @@ static int setup_qsv_frames(UdVideoEncoder *e, ID3D11Device *device, int w, int 
         return ret;
     /* QSV session on the same Intel adapter/device as the capture. */
     if ((ret = av_hwdevice_ctx_create_derived(&e->qsv_device, AV_HWDEVICE_TYPE_QSV, e->d3d_device, 0)) < 0) {
-        set_err(err, errlen, "derive QSV device from D3D11 (Intel driver / oneVPL runtime missing?)", ret);
+        set_err(err, errlen, "derive QSV device from D3D11: no Intel media runtime (oneVPL / Media SDK) "
+                             "accepted the capture device; update the Intel graphics driver", ret);
         return ret;
     }
     e->frames = av_hwframe_ctx_alloc(e->qsv_device);
@@ -356,9 +371,14 @@ static int open_codec(UdVideoEncoder *e, int w, int h, int fps, int kbps, int lo
     }
     /* No AV_CODEC_FLAG_GLOBAL_HEADER: VPS/SPS/PPS stay in-band on every IDR. */
 
-    if (e->backend == UD_BACKEND_QSV) {
-        c->pix_fmt = AV_PIX_FMT_QSV;
-        c->hw_frames_ctx = av_buffer_ref(e->frames);
+    if (is_qsv(e->backend)) {
+        if (e->frames) {
+            c->pix_fmt = AV_PIX_FMT_QSV;
+            c->hw_frames_ctx = av_buffer_ref(e->frames);
+        } else { /* own session, system-memory input */
+            c->pix_fmt = AV_PIX_FMT_NV12;
+            c->hw_device_ctx = av_buffer_ref(e->qsv_device);
+        }
         av_dict_set(&opts, "preset", "veryfast", 0);
         av_dict_set(&opts, "async_depth", "1", 0);
         av_dict_set(&opts, "low_power", low_power ? "1" : "0", 0);
@@ -366,7 +386,7 @@ static int open_codec(UdVideoEncoder *e, int w, int h, int fps, int kbps, int lo
         av_dict_set(&opts, "scenario", "remotegaming", 0);
         av_dict_set(&opts, "adaptive_i", "0", 0);
         av_dict_set(&opts, "adaptive_b", "0", 0);
-    } else if (e->backend == UD_BACKEND_AMF) {
+    } else if (is_amf(e->backend)) {
         /* Unknown keys stay in `opts` and are ignored by avcodec_open2 (older AMF builds). */
         c->pix_fmt = AV_PIX_FMT_NV12;
         av_dict_set(&opts, "usage", "ultralowlatency", 0);
@@ -426,7 +446,20 @@ static int open_codec(UdVideoEncoder *e, int w, int h, int fps, int kbps, int lo
     return ret;
 }
 
-/* `device`: the capture ID3D11Device (QSV), the DRM render node path (VAAPI), else unused.
+/* The system-memory input frame. */
+static int alloc_nv12(UdVideoEncoder *e, int w, int h, char *err, int errlen)
+{
+    int ret;
+    e->frame->format = AV_PIX_FMT_NV12;
+    e->frame->width = w;
+    e->frame->height = h;
+    if ((ret = av_frame_get_buffer(e->frame, 0)) < 0)
+        set_err(err, errlen, "av_frame_get_buffer(NV12)", ret);
+    return ret;
+}
+
+/* `device`: the capture ID3D11Device (QSV zero-copy; NULL: own QSV session), the DRM render node
+ * path (VAAPI), else unused.
  * `src_format`: UD_FMT_*; Windows always feeds NV12. */
 int ud_venc_open(int backend, void *device, int src_format, int w, int h, int fps, int kbps,
                  UdVideoEncoder **out, char *err, int errlen)
@@ -459,19 +492,23 @@ int ud_venc_open(int backend, void *device, int src_format, int w, int h, int fp
     }
 
 #ifdef _WIN32
-    if (backend == UD_BACKEND_QSV) {
-        if (!device) {
-            ret = AVERROR(EINVAL);
-            set_err(err, errlen, "QSV needs the capture ID3D11Device", ret);
+    if (is_qsv(backend)) {
+        if (device) {
+            if ((ret = setup_qsv_frames(e, (ID3D11Device *)device, w, h, err, errlen)) < 0)
+                goto fail;
+        } else if ((ret = av_hwdevice_ctx_create(&e->qsv_device, AV_HWDEVICE_TYPE_QSV, "hw", NULL, 0)) < 0) {
+            /* `-init_hw_device qsv=hw`: a session of its own, not tied to the capture device. */
+            set_err(err, errlen, "av_hwdevice_ctx_create(QSV hw): no Intel media runtime; "
+                                 "update the Intel graphics driver", ret);
             goto fail;
         }
-        if ((ret = setup_qsv_frames(e, (ID3D11Device *)device, w, h, err, errlen)) < 0)
-            goto fail;
         /* VDEnc (low_power) is the fastest path on Gen12+; fall back to VME. */
         ret = open_codec(e, w, h, fps, kbps, 1, err, errlen);
         if (ret < 0)
             ret = open_codec(e, w, h, fps, kbps, 0, err, errlen);
         if (ret < 0)
+            goto fail;
+        if (!device && (ret = alloc_nv12(e, w, h, err, errlen)) < 0)
             goto fail;
     } else
 #else
@@ -486,7 +523,7 @@ int ud_venc_open(int backend, void *device, int src_format, int w, int h, int fp
             goto fail;
     } else
 #endif
-    if (is_nvenc(backend) || backend == UD_BACKEND_AMF || backend == UD_BACKEND_X264) {
+    if (is_nvenc(backend) || is_amf(backend) || backend == UD_BACKEND_X264) {
 #ifdef _WIN32
         if (is_nvenc(backend) && device &&
             (ret = setup_nvenc_d3d11_frames(e, (ID3D11Device *)device, w, h, err, errlen)) < 0)
@@ -494,15 +531,9 @@ int ud_venc_open(int backend, void *device, int src_format, int w, int h, int fp
 #endif
         if ((ret = open_codec(e, w, h, fps, kbps, 0, err, errlen)) < 0)
             goto fail;
-        if (!e->frames) { /* system-memory input; zero-copy takes a pool texture per frame */
-            e->frame->format = AV_PIX_FMT_NV12;
-            e->frame->width = w;
-            e->frame->height = h;
-            if ((ret = av_frame_get_buffer(e->frame, 0)) < 0) {
-                set_err(err, errlen, "av_frame_get_buffer(NV12)", ret);
-                goto fail;
-            }
-        }
+        /* System-memory input; zero-copy takes a pool texture per frame. */
+        if (!e->frames && (ret = alloc_nv12(e, w, h, err, errlen)) < 0)
+            goto fail;
 #ifndef _WIN32
         if (is_nvenc(backend))
             e->awake = ud_awake_open();
@@ -531,7 +562,7 @@ int ud_venc_hw_begin_frame(UdVideoEncoder *e, void **texture, int *subresource)
     av_frame_unref(e->frame);
     if ((ret = av_hwframe_get_buffer(e->frames, e->frame, 0)) < 0)
         return ret;
-    if (e->backend != UD_BACKEND_QSV) {
+    if (!is_qsv(e->backend)) {
         *texture = e->frame->data[0];
         *subresource = (int)(intptr_t)e->frame->data[1];
         e->frame_pending = 1;
@@ -678,7 +709,7 @@ int ud_venc_submit_image(UdVideoEncoder *e, const uint8_t *data, int stride, int
 int ud_venc_sw_begin_frame(UdVideoEncoder *e, uint8_t **y, int *y_stride, uint8_t **uv, int *uv_stride)
 {
     int ret;
-    if (e->backend == UD_BACKEND_QSV || e->frames || e->src_format != UD_FMT_NV12)
+    if (e->frames || e->src_format != UD_FMT_NV12)
         return AVERROR(EINVAL);
     if ((ret = av_frame_make_writable(e->frame)) < 0)
         return ret;

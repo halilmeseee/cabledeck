@@ -1,12 +1,11 @@
-//! GPUs of this machine (sysfs only: no device is opened, so a sleeping GPU stays asleep) and the
-//! encoder choice.
+//! GPUs of this machine (sysfs only: no device is opened, so a sleeping GPU stays asleep).
 
 use std::ffi::CString;
 use std::fs;
 
 use anyhow::Result;
 
-use crate::ffenc::{Backend, EncoderChoice};
+
 
 pub const VENDOR_AMD: u32 = 0x1002;
 pub const VENDOR_INTEL: u32 = 0x8086;
@@ -67,38 +66,6 @@ fn pci_name(ids: &str, vendor: u32, device: u32) -> Option<String> {
 pub fn vaapi_render_node() -> Option<CString> {
     let gpu = enumerate_adapters().ok()?.into_iter().find(|a| a.vendor_id != VENDOR_NVIDIA)?;
     CString::new(gpu.node).ok()
-}
-
-/// Same interface as the Windows policy, without its runtime switching: the first that works.
-pub struct EncoderPolicy {
-    choice: EncoderChoice,
-}
-
-impl EncoderPolicy {
-    pub fn new(choice: EncoderChoice, _capture_vendor: u32) -> Self {
-        Self { choice }
-    }
-
-    pub fn choice(&self) -> EncoderChoice {
-        self.choice
-    }
-
-    pub fn is_auto(&self) -> bool {
-        false
-    }
-
-    pub fn disable_switching(&mut self) {}
-
-    pub fn due(&self) -> bool {
-        false
-    }
-
-    pub fn decide(&mut self) -> Backend {
-        match self.choice {
-            EncoderChoice::Fixed(b) => b,
-            EncoderChoice::Auto => Backend::PROBE_ORDER[0],
-        }
-    }
 }
 
 #[cfg(test)]

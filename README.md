@@ -51,20 +51,19 @@ konum ayarını her bağlantıda hatırlar.
 
 ## Kodlayıcılar
 
-`cabledeck-host` önce sanal ekranın çizileceği GPU'yu seçer (DXGI: etkin monitör çıkışları,
-ayrılmış VRAM). Dizüstünde entegre GPU tercih edilir, harici GPU uykuda kalır; 5 GB ve üzeri
-VRAM’li harici GPU zaten uyanık ve yükteyse NVENC’e geçilir (GTX 1650 gibi 4 GB kartlarda
-Quick Sync’te kalınır). Yakalama NVIDIA GPU’sundaysa NVENC kareleri kopyasız (D3D11) alır. Her aday gerçek bir `avcodec_open2` denemesiyle test edilir:
+Kodlayıcı, yakalanan monitörün bağlı olduğu DXGI adaptörüne göre seçilir (VRAM miktarına
+bakılmaz). Her aday gerçek bir `avcodec_open2` denemesiyle test edilir:
 
-| Sıra | Kodlayıcı | Donanım |
+| Yakalayan GPU | Sırayla denenen | Not |
 |---|---|---|
-| 1 | `hevc_qsv` | Intel Quick Sync (iGPU), zero-copy D3D11 |
-| 2 | `hevc_nvenc` | NVIDIA NVENC |
-| 3 | `hevc_amf` | AMD AMF |
-| 4 | `libx264` | CPU, H.264. Yalnızca tablet `h264` bildirirse |
+| NVIDIA (dGPU-only / MUX dahil) | `hevc_nvenc` → `h264_nvenc` | Kareler kopyasız (D3D11) |
+| Intel | `hevc_qsv` → `hevc_nvenc` → `h264_nvenc` → `h264_qsv` | QSV kopyasız; NVENC'e düşerse çapraz GPU kopyası olur |
+| AMD | `hevc_amf` → `h264_amf` | Kareler sistem belleğinden |
+
+Hiçbiri açılmazsa `libx264` (CPU). H.264 adayları yalnızca tablet `h264` bildirirse denenir.
 
 Kareler 120 Hz'lik bir zamanlayıcıyla (frame pacer) gönderilir. Elle seçim:
-`--encoder auto|qsv|nvenc|amf|x264` veya `CABLEDECK_ENCODER` ortam değişkeni.
+`--encoder auto|qsv|qsv-h264|nvenc|nvenc-h264|amf|amf-h264|x264` veya `CABLEDECK_ENCODER` ortam değişkeni.
 
 ## Ses aktarımı
 

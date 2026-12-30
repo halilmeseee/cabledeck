@@ -69,6 +69,12 @@ pub struct Telemetry {
     pub bitrate_kbps: u32,
     pub encoder: Option<&'static str>,
     pub gpu: String,
+    /// Adapter the screen is captured on (Windows).
+    pub capture_gpu: Option<String>,
+    /// Why QSV could not use the capture device (Windows).
+    pub qsv_error: Option<String>,
+    /// Frames go to the encoder as textures of the capture GPU (Windows).
+    pub zero_copy: Option<bool>,
     pub gdi: Option<String>,
     pub fps_now: f64,
     pub mbps_now: f64,
@@ -235,6 +241,9 @@ pub fn snapshot() -> Value {
         "video": {
             "encoder": t.encoder,
             "gpu": t.gpu,
+            "capture_gpu": t.capture_gpu,
+            "qsv_error": t.qsv_error,
+            "zero_copy": t.zero_copy,
             "width": t.width,
             "height": t.height,
             "fps_target": t.fps_target,

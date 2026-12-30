@@ -14,7 +14,7 @@ use cabledeck_protocol::{annexb, flags, packet_type};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 
 use crate::capture::Capturer;
-use crate::gpu::{self, wide_to_string, EncoderPolicy};
+use crate::gpu::wide_to_string;
 use crate::gpu_select;
 use crate::session::{Mode, Shared};
 use crate::{audio, video, Options};
@@ -38,14 +38,8 @@ fn vendor_output(vendor: u32) -> Result<String> {
 }
 
 pub fn run(opts: &Options) -> Result<()> {
-    // 1) Power policy (must not wake the dGPU).
-    let before = gpu::nvidia_power_state();
+    // 1) GPU selection.
     let render = gpu_select::render_adapter()?.context("donanım GPU bulunamadı")?;
-    let mut policy = EncoderPolicy::new(opts.encoder, render.info.vendor_id);
-    let first = policy.decide();
-    thread::sleep(Duration::from_millis(1500));
-    let second = policy.decide();
-    log::info!("[policy] RTX güç durumu {before:?} → karar {} / {}", first.ffmpeg_name(), second.ffmpeg_name());
 
     // 2) Raw encoder throughput on the current desktop image.
     let gdi = match vendor_output(render.info.vendor_id) {
@@ -67,7 +61,7 @@ pub fn run(opts: &Options) -> Result<()> {
     }
     let kbps = 40_000;
     let probe_mode = Mode { width: cap.width, height: cap.height, fps, bitrate_kbps: kbps };
-    let mut enc = video::open_first(&video::candidates(opts.encoder, second), &cap, &probe_mode, &["hevc", "h264"])?;
+    let mut enc = video::open_first(&video::candidates(opts.encoder, gpu_select::probe_order(cap.vendor)), &cap, &probe_mode, &["hevc", "h264"])?;
     let backend = enc.backend();
     let path = std::env::temp_dir().join(format!("cabledeck-selftest.{}", backend.codec()));
     let mut file = File::create(&path)?;
@@ -174,6 +168,5 @@ pub fn run(opts: &Options) -> Result<()> {
         Ok(r) => log::info!("[input] {r}"),
         Err(e) => log::warn!("[input] {e:#}"),
     }
-    log::info!("[policy] test sonrası RTX güç durumu: {:?}", gpu::nvidia_power_state());
     Ok(())
 }

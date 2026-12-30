@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 
@@ -150,6 +150,12 @@ impl Capturer {
                 let _ = mt.SetMultithreadProtected(true);
             }
 
+            // Dragging windows keeps the iGPU busy with DWM; our conversion and copy must not queue
+            // behind it (the read-back waits for them).
+            if let Err(e) = device.cast::<IDXGIDevice>().and_then(|d| d.SetGPUThreadPriority(7)) {
+                log::debug!("GPU iş parçacığı önceliği ayarlanamadı: {e}");
+            }
+
             let dup = output.DuplicateOutput(&device).context("DuplicateOutput")?;
             let mode = dup.GetDesc().ModeDesc;
             let (w, h) = (mode.Width, mode.Height);
@@ -204,6 +210,7 @@ impl Capturer {
             let cursor = CursorRenderer::new(&device)?;
 
             log::info!("Yakalama: {gdi_name} {w}x{h} — adaptör: {adapter_name}");
+            crate::telemetry::with(|t| t.capture_gpu = Some(adapter_name.clone()));
             Ok(Self {
                 device,
                 ctx,

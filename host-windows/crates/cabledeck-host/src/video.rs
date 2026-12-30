@@ -10,7 +10,6 @@ use cabledeck_protocol::{annexb, flags, packet_type};
 use crate::capture::Capturer;
 use crate::clock;
 use crate::ffenc::{Backend, EncoderChoice, VideoEncoder};
-use crate::gpu::EncoderPolicy;
 use crate::monitor::Target;
 use crate::pacer::FramePacer;
 use crate::session::{Mode, OutPacket, Shared};
@@ -39,15 +38,35 @@ pub struct VideoReady {
 #[cfg(windows)]
 fn open_encoder(backend: Backend, cap: &Capturer, mode: &Mode) -> Result<VideoEncoder> {
     let open = |device| VideoEncoder::open(backend, device, cap.width, cap.height, mode.fps, mode.bitrate_kbps);
-    match backend {
-        Backend::Qsv => open(Some(cap.device())),
+    let enc = match backend {
+        // Zero-copy only: if the Intel driver refuses, NVENC comes next (gpu_select::probe_order).
+        Backend::Qsv => {
+            let r = open(Some(cap.device()));
+            crate::telemetry::with(|t| t.qsv_error = r.as_ref().err().map(|e| format!("{e:#}")));
+            if r.is_err() {
+                log::warn!(
+                    "Intel QSV açılamadı. Intel ekran sürücüsü güncel mi kontrol edin (oneVPL / Media SDK \
+                     çalışma zamanı sürücüyle gelir; MFX -9 = çalışma zamanı bulunamadı)."
+                );
+            }
+            r
+        }
+        // For machines without another encoder: a QSV session of its own, fed from system memory.
+        Backend::QsvH264 => open(Some(cap.device())).or_else(|e| {
+            log::warn!("h264_qsv kopyasız yol açılamadı ({e:#}); ayrı QSV oturumu deneniyor");
+            open(None)
+        }),
         // Captured on the NVIDIA GPU itself: NVENC takes the texture, no round trip through the CPU.
-        Backend::Nvenc if cap.vendor == crate::gpu::VENDOR_NVIDIA => open(Some(cap.device())).or_else(|e| {
+        Backend::Nvenc | Backend::NvencH264 if cap.vendor == crate::gpu::VENDOR_NVIDIA => open(Some(cap.device())).or_else(|e| {
             log::warn!("NVENC kopyasız yol açılamadı ({e:#}); kareler sistem belleğinden yüklenecek");
             open(None)
         }),
         _ => open(None),
-    }
+    }?;
+    let zero_copy = enc.uses_hw_frames();
+    log::info!("Kare yolu ({}): {}", backend.ffmpeg_name(), if zero_copy { "sıfır-kopya" } else { "sistem belleği" });
+    crate::telemetry::with(|t| t.zero_copy = Some(zero_copy));
+    Ok(enc)
 }
 
 #[cfg(target_os = "linux")]
@@ -101,13 +120,11 @@ pub(crate) fn submit_frame(enc: &mut VideoEncoder, cap: &mut Capturer, ts: u64, 
 }
 
 /// Backends to try, in order. A fixed choice (`--encoder` / `CABLEDECK_ENCODER`) is tried alone;
-/// `auto` tries the policy's pick first, then the rest of `Backend::PROBE_ORDER`.
-pub(crate) fn candidates(choice: EncoderChoice, preferred: Backend) -> Vec<Backend> {
+/// `auto` follows the adapter the monitor is captured on (`gpu_select::probe_order`).
+pub(crate) fn candidates(choice: EncoderChoice, auto: Vec<Backend>) -> Vec<Backend> {
     match choice {
         EncoderChoice::Fixed(b) => vec![b],
-        EncoderChoice::Auto => {
-            std::iter::once(preferred).chain(Backend::PROBE_ORDER.into_iter().filter(|&b| b != preferred)).collect()
-        }
+        EncoderChoice::Auto => auto,
     }
 }
 
@@ -155,18 +172,18 @@ pub fn run(
     ready: Sender<Result<VideoReady>>,
     start: Receiver<()>,
 ) {
-    let setup = || -> Result<(Capturer, VideoEncoder, EncoderPolicy)> {
+    let setup = || -> Result<(Capturer, VideoEncoder)> {
         let cap = Capturer::new(&target, mode.fps)?;
-        let mut policy = EncoderPolicy::new(choice, cap.vendor);
-        let preferred = policy.decide();
-        let enc = open_first(&candidates(choice, preferred), &cap, &mode, &codecs)?;
-        if enc.backend() != preferred {
-            // The policy's pick does not work here: stop the QSV/NVENC runtime switching.
-            policy.disable_switching();
-        }
-        Ok((cap, enc, policy))
+        let order = candidates(choice, crate::gpu_select::probe_order(cap.vendor));
+        log::info!(
+            "Kodlayıcı sırası (yakalama GPU'su 0x{:04X}): {}",
+            cap.vendor,
+            order.iter().map(|b| b.ffmpeg_name()).collect::<Vec<_>>().join(" → ")
+        );
+        let enc = open_first(&order, &cap, &mode, &codecs)?;
+        Ok((cap, enc))
     };
-    let (mut cap, mut enc, mut policy) = match setup() {
+    let (mut cap, mut enc) = match setup() {
         Ok(v) => {
             let _ = ready.send(Ok(VideoReady { width: v.0.width, height: v.0.height, backend: v.1.backend() }));
             v
@@ -187,7 +204,7 @@ pub fn run(
     if start.recv().is_err() {
         return; // session aborted before streaming
     }
-    if let Err(e) = stream(&mut cap, &mut enc, &mut policy, &mode, &shared, &tx) {
+    if let Err(e) = stream(&mut cap, &mut enc, choice, &mode, &shared, &tx) {
         log::error!("video: {e:#}");
     }
     shared.abort();
@@ -215,7 +232,7 @@ impl Timing {
 fn stream(
     cap: &mut Capturer,
     enc: &mut VideoEncoder,
-    policy: &mut EncoderPolicy,
+    choice: EncoderChoice,
     mode: &Mode,
     shared: &Shared,
     tx: &SyncSender<OutPacket>,
@@ -237,24 +254,6 @@ fn stream(
     log::info!("Kare hızı sınırı: {limit} fps (aralık {} µs)", pacer.interval().as_micros());
 
     while !shared.stop.load(Ordering::Relaxed) {
-        if policy.is_auto() && policy.due() {
-            let want = policy.decide();
-            if want != enc.backend() {
-                match open_encoder(want, cap, mode) {
-                    Ok(new) => {
-                        param_sets = None; // the new encoder's VPS/SPS/PPS differ
-                        log::info!("Kodlayıcı değişti: {} → {}", enc.backend().ffmpeg_name(), new.backend().ffmpeg_name());
-                        crate::gpu_select::emit_encoder(new.backend());
-                        *enc = new; // a fresh encoder starts with an IDR
-                    }
-                    Err(e) => {
-                        log::warn!("kodlayıcı değiştirilemedi: {e:#}; otomatik geçiş kapatıldı");
-                        policy.disable_switching();
-                    }
-                }
-            }
-        }
-
         if gui_stats.0.elapsed().as_secs() >= 1 {
             let secs = gui_stats.0.elapsed().as_secs_f64();
             let (fps, mbps) = ((gui_stats.1 as f64 / secs).round(), (gui_stats.2 as f64 * 8.0 / secs / 1e5).round() / 10.0);
@@ -330,17 +329,15 @@ fn stream(
             // Same codec only: the client was already configured for it (config.video.codec).
             // A fixed --encoder never falls over to another backend.
             let (old, codec) = (enc.backend(), enc.backend().codec());
-            let order: Vec<Backend> = match policy.choice() {
-                EncoderChoice::Fixed(b) => vec![b],
-                EncoderChoice::Auto => std::iter::once(old)
-                    .chain(Backend::PROBE_ORDER.into_iter().filter(|b| *b != old && b.codec() == codec))
-                    .collect(),
-            };
+            let order: Vec<Backend> = std::iter::once(old)
+                .chain(candidates(choice, crate::gpu_select::probe_order(cap.vendor)).into_iter().filter(|b| *b != old && b.codec() == codec))
+                .collect();
             *enc = open_first(&order, cap, mode, &[codec]).context("kodlayıcı yeniden açılamadı")?;
             if enc.backend() != old {
                 param_sets = None;
                 crate::gpu_select::emit_encoder(enc.backend());
-                policy.disable_switching(); // do not switch back to the backend that just failed
+                let gpu = crate::gpu_select::encoder_gpu(enc.backend());
+                crate::telemetry::with(|t| t.gpu = format!("{} • {}", gpu.name, gpu.kind));
             }
             wait_for_idr = true;
             shared.force_keyframe.store(true, Ordering::Release);

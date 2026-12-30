@@ -92,7 +92,7 @@ fn capture(opts: &Options, mode: &Mode) -> Result<String> {
     let mut slot = MonitorSlot::new();
     let target = monitor::prepare(&mut slot, opts, mode)?;
     let mut cap = Capturer::new(&target, mode.fps)?;
-    let mut enc = video::open_first(&video::candidates(opts.encoder, Backend::PROBE_ORDER[0]), &cap, mode, &["hevc", "h264"])?;
+    let mut enc = video::open_first(&video::candidates(opts.encoder, crate::gpu_select::probe_order(cap.vendor)), &cap, mode, &["hevc", "h264"])?;
     let (start, mut frames, mut late) = (Instant::now(), 0u32, Duration::ZERO);
     while start.elapsed() < Duration::from_secs(2) {
         if let Some(ts) = cap.acquire(50)? {

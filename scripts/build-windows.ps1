@@ -32,6 +32,8 @@ if (-not $SkipHost) {
     # survives spaces in paths.
     $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=~", "--remap-path-prefix=$repo=.",
         '-Clink-arg=/PDBALTPATH:%_PDB%') -join [char]0x1f
+    # Same for __FILE__ in the vendored C code (libusb). cc splits CFLAGS at spaces.
+    if ($env:USERPROFILE -notmatch ' ') { $env:CFLAGS = "/d1trimfile:$env:USERPROFILE\" }
     Push-Location $hostDir
     try {
         cargo build --release -p cabledeck-host

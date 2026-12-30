@@ -7,9 +7,9 @@
 //!   (A380 / A750 / B580, gigabytes of VRAM) is therefore picked as the main GPU, not mistaken
 //!   for a laptop iGPU; an NVIDIA or AMD card likewise.
 //!
-//! The encoder follows the vendor of the chosen GPU: Intel → hevc_qsv, NVIDIA → hevc_nvenc,
-//! AMD → hevc_amf, anything else → libx264. Only DXGI enumeration is used (descriptions, VRAM,
-//! outputs): no device is created, so a sleeping dGPU is not woken up.
+//! The encoder follows the adapter that captures the monitor, not this selection: see
+//! [`probe_order`]. Only DXGI enumeration is used (descriptions, VRAM, outputs): no device is
+//! created, so a sleeping dGPU is not woken up.
 
 use anyhow::{Context, Result};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
@@ -99,13 +99,17 @@ pub fn select(gpus: &[GpuCandidate], laptop: bool) -> Option<&GpuCandidate> {
         .or_else(|| gpus.iter().max_by_key(|g| g.dedicated_vram))
 }
 
-/// The encoder that belongs to a GPU vendor.
-pub fn backend_for_vendor(vendor: u32) -> Backend {
+/// Backends `--encoder auto` tries, by the vendor of the adapter the monitor is captured on: its
+/// own encoder first, whatever its VRAM, and libx264 last.
+pub fn probe_order(vendor: u32) -> Vec<Backend> {
+    use Backend::*;
     match vendor {
-        VENDOR_INTEL => Backend::Qsv,
-        VENDOR_NVIDIA => Backend::Nvenc,
-        VENDOR_AMD => Backend::Amf,
-        _ => Backend::X264,
+        VENDOR_NVIDIA => vec![Nvenc, NvencH264, X264],
+        // No Intel media runtime (MFX -9): NVENC with a cross-GPU copy. h264_qsv comes after it for
+        // Intel-only machines (it also tries a QSV session of its own).
+        VENDOR_INTEL => vec![Qsv, Nvenc, NvencH264, QsvH264, X264],
+        VENDOR_AMD => vec![Amf, AmfH264, X264],
+        _ => vec![X264],
     }
 }
 
@@ -122,9 +126,9 @@ pub struct EncoderGpu {
 /// the most VRAM when there are several).
 pub fn describe_encoder_gpu(backend: Backend, gpus: &[GpuCandidate]) -> EncoderGpu {
     let (vendor_id, vendor) = match backend {
-        Backend::Qsv => (VENDOR_INTEL, "intel"),
-        Backend::Nvenc => (VENDOR_NVIDIA, "nvidia"),
-        Backend::Amf => (VENDOR_AMD, "amd"),
+        Backend::Qsv | Backend::QsvH264 => (VENDOR_INTEL, "intel"),
+        Backend::Nvenc | Backend::NvencH264 => (VENDOR_NVIDIA, "nvidia"),
+        Backend::Amf | Backend::AmfH264 => (VENDOR_AMD, "amd"),
         Backend::X264 => return EncoderGpu { name: "CPU (x264)".into(), kind: "CPU", vendor: "cpu" },
     };
     let gpu = gpus
@@ -133,7 +137,7 @@ pub fn describe_encoder_gpu(backend: Backend, gpus: &[GpuCandidate]) -> EncoderG
         .max_by_key(|g| (g.active_outputs > 0, g.dedicated_vram));
     let name = gpu.map_or_else(|| backend.ffmpeg_name().to_owned(), |g| g.info.name.clone());
     // NVIDIA has no integrated GPUs on Windows PCs; Intel and AMD by dedicated VRAM.
-    let integrated = backend != Backend::Nvenc && gpu.is_some_and(|g| g.integrated());
+    let integrated = vendor_id != VENDOR_NVIDIA &&gpu.is_some_and(|g| g.integrated());
     EncoderGpu { name, kind: if integrated { "iGPU" } else { "dGPU" }, vendor }
 }
 
@@ -157,13 +161,12 @@ pub fn render_adapter() -> Result<Option<GpuCandidate>> {
     let chosen = select(&gpus, laptop).cloned();
     if let Some(g) = &chosen {
         log::info!(
-            "GPU seçimi ({}): {} — {} MB VRAM, {} etkin çıkış{} → {}",
+            "Sanal ekran GPU seçimi ({}): {} — {} MB VRAM, {} etkin çıkış{}",
             if laptop { "dizüstü" } else { "masaüstü" },
             g.info.name,
             g.dedicated_vram / (1024 * 1024),
             g.active_outputs,
-            if g.primary { ", ana ekran" } else { "" },
-            backend_for_vendor(g.info.vendor_id).ffmpeg_name()
+            if g.primary { ", ana ekran" } else { "" }
         );
     }
     Ok(chosen)
@@ -207,7 +210,7 @@ mod tests {
         let g = [gpu("Intel UHD 770", VENDOR_INTEL, GB / 8, 0, false), gpu("Intel Arc B580", VENDOR_INTEL, 12 * GB, 1, true)];
         let s = select(&g, false).unwrap();
         assert_eq!(s.info.name, "Intel Arc B580");
-        assert_eq!(backend_for_vendor(s.info.vendor_id), Backend::Qsv);
+        assert_eq!(probe_order(s.info.vendor_id)[0], Backend::Qsv);
     }
 
     #[test]
@@ -215,9 +218,9 @@ mod tests {
         let g = [gpu("Radeon RX 7800", VENDOR_AMD, 16 * GB, 1, false), gpu("RTX 4070", VENDOR_NVIDIA, 12 * GB, 2, true)];
         let s = select(&g, false).unwrap();
         assert_eq!(s.info.name, "RTX 4070");
-        assert_eq!(backend_for_vendor(s.info.vendor_id), Backend::Nvenc);
+        assert_eq!(probe_order(s.info.vendor_id)[0], Backend::Nvenc);
         let g = [gpu("Radeon RX 7800", VENDOR_AMD, 16 * GB, 1, true)];
-        assert_eq!(backend_for_vendor(select(&g, false).unwrap().info.vendor_id), Backend::Amf);
+        assert_eq!(probe_order(select(&g, false).unwrap().info.vendor_id)[0], Backend::Amf);
     }
 
     #[test]
@@ -238,10 +241,18 @@ mod tests {
     }
 
     #[test]
+    fn each_capture_adapter_uses_its_own_encoder() {
+        use Backend::*;
+        assert_eq!(probe_order(VENDOR_NVIDIA), [Nvenc, NvencH264, X264]);
+        assert_eq!(probe_order(VENDOR_INTEL)[..2], [Qsv, Nvenc]);
+        assert_eq!(probe_order(VENDOR_AMD), [Amf, AmfH264, X264]);
+    }
+
+    #[test]
     fn no_outputs_anywhere_falls_back_to_the_biggest_gpu() {
         let g = [gpu("A", VENDOR_INTEL, GB / 8, 0, false), gpu("B", VENDOR_NVIDIA, 8 * GB, 0, false)];
         assert_eq!(select(&g, false).unwrap().info.name, "B");
         assert!(select(&[], false).is_none());
-        assert_eq!(backend_for_vendor(0x1234), Backend::X264);
+        assert_eq!(probe_order(0x1234), [Backend::X264]);
     }
 }

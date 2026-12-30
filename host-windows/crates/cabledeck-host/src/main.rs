@@ -224,9 +224,9 @@ KULLANIM: cabledeck-host [seçenekler]
 Bağlantı: USB (AOA2). Takılı Android cihaz aksesuar moduna alınır (18D1:2D00 / 2D01) ve
 WinUSB bulk uçlarından doğrudan akış yapılır.
 
-  --encoder auto|qsv|nvenc|amf|x264
+  --encoder auto|qsv|qsv-h264|nvenc|nvenc-h264|amf|amf-h264|x264
                              Kodlayıcı (varsayılan: auto, ya da CABLEDECK_ENCODER ortam değişkeni)
-                             auto: hevc_qsv → hevc_nvenc → hevc_amf → libx264 sırasıyla
+                             auto: yakalayan GPU'nun kodlayıcısı, son çare libx264
                              donanım testi; çalışan ilki seçilir
   --display auto|vdd|idd|secondary|mirror
                              Yakalanacak ekran (varsayılan: auto = VDD → UD IDD (legacy)

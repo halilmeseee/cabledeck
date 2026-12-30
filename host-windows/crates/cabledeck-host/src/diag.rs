@@ -216,6 +216,21 @@ fn parse_run(lines: &[&str], path: &std::path::Path) -> Value {
         if let Some(g) = between(l, "Yakalama: ", " ") {
             v["display"]["selected"] = json!({"gdi": g});
         }
+        if l.contains("Yakalama: ") {
+            v["video"]["qsv_error"] = Value::Null;
+        }
+        if let Some((_, g)) = l.split_once("Kodlayıcı donanımı: ") {
+            v["video"]["gpu"] = json!(g.trim());
+        }
+        if let Some((_, p)) = l.split_once("Kare yolu (") {
+            v["video"]["zero_copy"] = json!(p.ends_with("sıfır-kopya"));
+        }
+        if let Some((_, a)) = l.split_once("— adaptör: ") {
+            v["video"]["capture_gpu"] = json!(a.trim());
+        }
+        if l.contains("_qsv kopyasız yol açılamadı") || l.contains("_qsv donanım testi başarısız") {
+            v["video"]["qsv_error"] = json!(l.split_once("] ").map_or(*l, |x| x.1));
+        }
         if let Some((_, rest)) = l.split_once("Ses: WASAPI loopback (") {
             v["audio"]["device"] = json!(rest.rsplit_once("), ").map_or(rest, |x| x.0));
         }
@@ -383,6 +398,18 @@ pub fn analyze(r: &Value) -> Vec<(&'static str, String)> {
                 "Düşük FPS: Desktop Duplication yalnız ekran içeriği değişince kare üretir; statik masaüstünde normaldir.".into(),
             ));
         }
+    }
+
+    if r["video"]["capture_gpu"].as_str().is_some_and(|g| g.contains("Intel"))
+        && r["video"]["encoder"].as_str().is_some_and(|e| e.ends_with("_nvenc"))
+    {
+        out.push(("UYARI", "Çapraz GPU kopyalama aktif: yüksek kodlama gecikmesi beklenir (Intel yakalıyor, NVIDIA kodluyor).".into()));
+    }
+    if let Some(e) = r["video"]["qsv_error"].as_str() {
+        out.push((
+            "UYARI",
+            format!("Intel QSV açılamadı: {e}. Intel ekran sürücüsünü güncelleyin (oneVPL / Media SDK çalışma zamanı sürücüyle gelir; günlükteki 'MFX session: -9' = çalışma zamanı bulunamadı)."),
+        ));
     }
 
     // Input: monitors left of / above the primary.
@@ -567,7 +594,17 @@ fn render(r: &Value, findings: &[(&str, String)]) -> String {
 
     let v = &r["video"];
     let mut line = |k: &str, v: String| o.push_str(&format!("  {k:<26}: {v}\n"));
-    line("Encoder", format!("{}{}", s(&v["encoder"]), v["gpu"].as_str().filter(|g| !g.is_empty()).map_or(String::new(), |g| format!(" ({g})"))));
+    line("Encoder", s(&v["encoder"]));
+    line("Yakalama adaptörü", s(&v["capture_gpu"]));
+    line("Kodlayıcı adaptörü", s(&v["gpu"]));
+    line(
+        "Kare yolu",
+        match v["zero_copy"].as_bool() {
+            Some(true) => "sıfır-kopya aktif (yakalama ve kodlama aynı GPU'da)".into(),
+            Some(false) => "sıfır-kopya yok: kareler sistem belleğinden geçiyor".into(),
+            None => "—".into(),
+        },
+    );
     line(
         "Mod",
         format!("{}x{} @ {} Hz, hedef {} kbps", s(&v["width"]), s(&v["height"]), s(&v["fps_target"]), s(&v["bitrate_kbps"])),
@@ -722,6 +759,33 @@ mod tests {
         });
         extra(&mut r);
         analyze(&r)
+    }
+
+    #[test]
+    fn zero_copy_and_both_adapters_are_reported() {
+        let lines = [
+            r"[t INFO  cabledeck_host::capture] Yakalama: \.DISPLAY1 1920x1200 — adaptör: NVIDIA GeForce GTX 1650",
+            "[t INFO  cabledeck_host::video] Kare yolu (hevc_nvenc): sıfır-kopya",
+            "[t INFO  cabledeck_host::session] Kodlayıcı donanımı: NVIDIA GeForce GTX 1650 • dGPU",
+        ];
+        let r = parse_run(&lines, std::path::Path::new("x.log"));
+        let text = render(&r, &analyze(&r));
+        for want in ["Yakalama adaptörü", "Kodlayıcı adaptörü", "NVIDIA GeForce GTX 1650 • dGPU", "sıfır-kopya aktif"] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+    }
+
+    #[test]
+    fn cross_gpu_and_qsv_failure_are_warned() {
+        let lines = [
+            r"[t INFO  cabledeck_host::capture] Yakalama: \\.\DISPLAY7 1920x1200 — adaptör: Intel(R) UHD Graphics",
+            "[t WARN  cabledeck_host::video] hevc_qsv kopyasız yol açılamadı (x); ayrı QSV oturumu deneniyor.",
+            "[t INFO  cabledeck_host::video] Kodlayıcı seçildi: hevc_nvenc (başarısız: hevc_qsv, h264_qsv)",
+        ];
+        let f = analyze(&parse_run(&lines, std::path::Path::new("x.log")));
+        assert!(f.iter().any(|(l, t)| *l == "UYARI" && t.starts_with("Çapraz GPU")), "{f:?}");
+        assert!(f.iter().any(|(l, t)| *l == "UYARI" && t.starts_with("Intel QSV")), "{f:?}");
+        assert!(!live(|r| r["video"]["encoder"] = json!("hevc_nvenc")).iter().any(|(_, t)| t.starts_with("Çapraz GPU")));
     }
 
     #[test]

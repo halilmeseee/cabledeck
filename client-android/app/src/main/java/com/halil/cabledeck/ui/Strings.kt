@@ -63,7 +63,7 @@ private val TurkishStrings = CableDeckStrings(
     btnGithubRepo = "GitHub Deposu",
     btnReportIssue = "Sorun Bildir",
     cardAboutTitle = "Hakkında",
-    aboutSignature = "CableDeck v1.2.0 • Geliştirici: Halil Meşe",
+    aboutSignature = "CableDeck v1.2.1 • Geliştirici: Halil Meşe",
     canvasWaitingTitle = "PC USB bağlantısı bekleniyor",
     canvasWaitingSubtitle = "Kablo takıldığında otomatik başlar"
 )
@@ -96,7 +96,7 @@ private val EnglishStrings = CableDeckStrings(
     btnGithubRepo = "GitHub Repository",
     btnReportIssue = "Report an Issue",
     cardAboutTitle = "About",
-    aboutSignature = "CableDeck v1.2.0 • Developer: Halil Meşe",
+    aboutSignature = "CableDeck v1.2.1 • Developer: Halil Meşe",
     canvasWaitingTitle = "Waiting for PC USB connection",
     canvasWaitingSubtitle = "Starts automatically when USB cable is plugged in"
 )

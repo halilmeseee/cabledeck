@@ -104,9 +104,14 @@ pub enum Backend {
     /// AMD AMF, `hevc_amf`
     #[cfg(windows)]
     Amf,
+    /// AMD AMF, `h264_amf`
+    #[cfg(windows)]
+    AmfH264,
     /// NVIDIA NVENC, `h264_nvenc`
-    #[cfg(target_os = "linux")]
     NvencH264,
+    /// Intel Quick Sync, `h264_qsv`
+    #[cfg(windows)]
+    QsvH264,
     /// Intel / AMD through VA-API, `hevc_vaapi`
     #[cfg(target_os = "linux")]
     Vaapi,
@@ -120,7 +125,8 @@ pub enum Backend {
 impl Backend {
     /// Automatic probe order: fastest hardware HEVC first, software last.
     #[cfg(windows)]
-    pub const PROBE_ORDER: [Backend; 4] = [Backend::Qsv, Backend::Nvenc, Backend::Amf, Backend::X264];
+    pub const PROBE_ORDER: [Backend; 7] =
+        [Backend::Qsv, Backend::QsvH264, Backend::Nvenc, Backend::NvencH264, Backend::Amf, Backend::AmfH264, Backend::X264];
     /// Automatic probe order: the integrated GPU (it already draws the desktop, so no image has to be
     /// copied, and an NVIDIA GPU can stay asleep), NVENC, software.
     #[cfg(target_os = "linux")]
@@ -129,7 +135,7 @@ impl Backend {
 
     /// Values of `--encoder`, besides `auto`.
     #[cfg(windows)]
-    pub const NAMES: &str = "qsv|nvenc|amf|x264";
+    pub const NAMES: &str = "qsv|qsv-h264|nvenc|nvenc-h264|amf|amf-h264|x264";
     #[cfg(target_os = "linux")]
     pub const NAMES: &str = "vaapi|vaapi-h264|nvenc|nvenc-hevc|x264";
 
@@ -142,8 +148,11 @@ impl Backend {
             #[cfg(windows)]
             Backend::Amf => 2,
             Backend::X264 => 3,
-            #[cfg(target_os = "linux")]
             Backend::NvencH264 => 4,
+            #[cfg(windows)]
+            Backend::QsvH264 => 7,
+            #[cfg(windows)]
+            Backend::AmfH264 => 8,
             #[cfg(target_os = "linux")]
             Backend::VaapiH264 => 5,
             #[cfg(target_os = "linux")]
@@ -159,8 +168,11 @@ impl Backend {
             #[cfg(windows)]
             Backend::Amf => "hevc_amf",
             Backend::X264 => "libx264",
-            #[cfg(target_os = "linux")]
             Backend::NvencH264 => "h264_nvenc",
+            #[cfg(windows)]
+            Backend::QsvH264 => "h264_qsv",
+            #[cfg(windows)]
+            Backend::AmfH264 => "h264_amf",
             #[cfg(target_os = "linux")]
             Backend::VaapiH264 => "h264_vaapi",
             #[cfg(target_os = "linux")]
@@ -180,6 +192,9 @@ impl Backend {
             "qsv" | "hevc_qsv" => Some(Backend::Qsv),
             "nvenc" | "hevc_nvenc" => Some(Backend::Nvenc),
             "amf" | "hevc_amf" => Some(Backend::Amf),
+            "amf-h264" | "h264_amf" => Some(Backend::AmfH264),
+            "qsv-h264" | "h264_qsv" => Some(Backend::QsvH264),
+            "nvenc-h264" | "h264_nvenc" => Some(Backend::NvencH264),
             "x264" | "libx264" | "h264" => Some(Backend::X264),
             _ => None,
         }
@@ -210,8 +225,7 @@ impl Backend {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderChoice {
-    /// Probe `Backend::PROBE_ORDER` and keep the first that opens. Windows: QSV/NVENC switch at
-    /// runtime by the RTX power policy (gpu.rs).
+    /// Probe `gpu_select::probe_order` of the capture adapter and keep the first that opens.
     Auto,
     /// Only this backend (`--encoder` or `CABLEDECK_ENCODER`).
     Fixed(Backend),
@@ -316,13 +330,13 @@ pub struct VideoEncoder {
 unsafe impl Send for VideoEncoder {}
 
 impl VideoEncoder {
-    /// `device`: the capture device. Required for QSV; with it NVENC takes textures of that (NVIDIA)
-    /// device. `None`: system-memory input.
+    /// `device`: the capture device; QSV and (NVIDIA) NVENC then take its textures.
+    /// `None`: system-memory input (QSV opens its own session).
     #[cfg(windows)]
     pub fn open(backend: Backend, device: Option<&ID3D11Device>, width: u32, height: u32, fps: u32, kbps: u32) -> Result<Self> {
         let dev = device.map_or(ptr::null_mut(), |d| d.as_raw());
         let raw = Self::open_raw(backend, dev, 0, width, height, fps, kbps)?;
-        let hw_frames = backend == Backend::Qsv || (backend == Backend::Nvenc && device.is_some());
+        let hw_frames = device.is_some() && !matches!(backend, Backend::Amf | Backend::AmfH264 | Backend::X264);
         Ok(Self { raw, backend, height, hw_frames })
     }
 
@@ -540,6 +554,31 @@ mod tests {
             let mut device = None;
             D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, None).ok()?;
             device
+        }
+    }
+
+    /// The fallback when QSV cannot use the capture device: its own session, system-memory input.
+    /// Passes without doing anything on a machine without an Intel GPU.
+    #[test]
+    fn qsv_encodes_system_memory_frames() {
+        let adapters = crate::gpu::enumerate_adapters().unwrap_or_default();
+        if !adapters.iter().any(|a| a.vendor_id == crate::gpu::VENDOR_INTEL) {
+            return;
+        }
+        for backend in [Backend::Qsv, Backend::QsvH264] {
+            let mut enc = VideoEncoder::open(backend, None, 1920, 1200, 120, 40_000).unwrap();
+            assert!(!enc.uses_hw_frames());
+            let mut packets = 0;
+            for i in 0..30u64 {
+                let p = enc.begin_sw_frame().unwrap();
+                p.y.fill(16);
+                p.uv.fill(128);
+                enc.submit(i * 8_333, false).unwrap();
+                while enc.receive().unwrap().is_some() {
+                    packets += 1;
+                }
+            }
+            assert_eq!(packets, 30, "{}", backend.ffmpeg_name());
         }
     }
 
